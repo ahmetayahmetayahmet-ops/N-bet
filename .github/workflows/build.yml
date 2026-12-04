@@ -33,10 +33,14 @@ jobs:
         with:
           python-version: '3.11'
 
-      - name: Android SDK
-        uses: android-actions/setup-android@v4
-        with:
-          packages: 'platform-tools'
+      - name: Android SDK (makinede hazir gelen SDK'yi kullan)
+        run: |
+          export ANDROID_HOME=/usr/local/lib/android/sdk
+          sudo mkdir -p "$ANDROID_HOME/licenses"
+          printf '\n24333f8a63b6825ea9c5514f83c2829b004d1fee\n8933bad161af4178b1185d1a37fbf41ea5269c55\nd56f5187479451eabf01fb78af6dfcb131a6481e\n' | sudo tee "$ANDROID_HOME/licenses/android-sdk-license" > /dev/null
+          sudo env "PATH=$PATH" "JAVA_HOME=$JAVA_HOME" "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" "platforms;android-34" "build-tools;34.0.0"
+          echo "ANDROID_HOME=$ANDROID_HOME" >> "$GITHUB_ENV"
+          echo "ANDROID_SDK_ROOT=$ANDROID_HOME" >> "$GITHUB_ENV"
 
       - name: Gradle 8.9
         uses: gradle/actions/setup-gradle@v4
@@ -56,7 +60,7 @@ jobs:
 
       - name: Kutuphaneleri hazirla (pdfplumber + pdfminer saf Python, pypdfium2 yerine bos kukla)
         run: |
-          pip download --no-deps --only-binary=:all: pdfplumber==0.11.4 pdfminer.six==20240706 -d /tmp/w
+          pip download --no-deps --only-binary=:all: pdfplumber==0.11.10 pdfminer.six==20260107 -d /tmp/w
           for w in /tmp/w/*.whl; do unzip -q -o "$w" -x '*.dist-info/*' -d app/src/main/python; done
           mkdir -p app/src/main/python/pypdfium2
           cat > app/src/main/python/pypdfium2/__init__.py <<'EOF'
