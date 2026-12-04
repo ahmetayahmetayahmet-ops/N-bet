@@ -1,0 +1,626 @@
+name: Nobet APK Derle
+
+# Ne zaman calisir:
+#  - repoya her dosya yukledigimde / degistirdigimde (push) OTOMATIK baslar
+#  - Actions sekmesinden "Run workflow" ile elle de baslatilabilir
+on:
+  push:
+    branches: [main, master]
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+env:
+  JAVA_TOOL_OPTIONS: -Dfile.encoding=UTF-8
+
+jobs:
+  build:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    steps:
+      - name: Repoyu indir
+        uses: actions/checkout@v4
+
+      - name: Java 17
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '17'
+
+      - name: Python 3.11 (Chaquopy derleme icin)
+        uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+
+      - name: Android SDK
+        uses: android-actions/setup-android@v3
+
+      - name: Gradle 8.9
+        uses: gradle/actions/setup-gradle@v4
+        with:
+          gradle-version: '8.9'
+
+      - name: Senin iki Python dosyani bul ve projeye kopyala
+        run: |
+          P=$(find . -maxdepth 1 -name 'nobet_pipeline*.py' | sort -V | tail -1)
+          A=$(find . -maxdepth 1 -name 'n*analiz*.py' | sort -V | tail -1)
+          [ -n "$P" ] || { echo "::error::Repoda nobet_pipeline*.py dosyasi yok. Dosyayi repoya yukle."; exit 1; }
+          [ -n "$A" ] || { echo "::error::Repoda n*analiz*.py (nöbet_analiz) dosyasi yok. Dosyayi repoya yukle."; exit 1; }
+          echo "Kullanilan dosyalar: $P  |  $A"
+          mkdir -p app/src/main/python app/src/main/assets/fonts app/src/main/java/tr/nobet/app
+          cp "$P" app/src/main/python/nobet_pipeline.py
+          cp "$A" app/src/main/python/nobet_analiz.py
+
+      - name: Kutuphaneleri hazirla (pdfplumber + pdfminer saf Python, pypdfium2 yerine bos kukla)
+        run: |
+          pip download --no-deps --only-binary=:all: pdfplumber==0.11.10 pdfminer.six==20260107 -d /tmp/w
+          for w in /tmp/w/*.whl; do unzip -q -o "$w" -x '*.dist-info/*' -d app/src/main/python; done
+          mkdir -p app/src/main/python/pypdfium2
+          cat > app/src/main/python/pypdfium2/__init__.py <<'EOF'
+          # pdfplumber sadece sayfa resmi cizerken pypdfium2 ister; bu uygulama resim cizmez.
+          class PdfiumError(Exception):
+              pass
+
+
+          class PdfDocument:
+              def __init__(self, *a, **k):
+                  raise PdfiumError("Sayfa resmi bu uygulamada kullanilmiyor")
+          EOF
+
+      - name: Turkce karakterli yazi tipi (DejaVu) ekle
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq fonts-dejavu-core fonts-dejavu-extra
+          for f in DejaVuSans.ttf DejaVuSans-Bold.ttf DejaVuSans-Oblique.ttf; do
+            cp "/usr/share/fonts/truetype/dejavu/$f" app/src/main/assets/fonts/
+          done
+          ls -l app/src/main/assets/fonts
+
+      - name: Gradle proje dosyalarini olustur
+        run: |
+          cat > settings.gradle <<'EOF'
+          pluginManagement {
+              repositories {
+                  google()
+                  mavenCentral()
+                  gradlePluginPortal()
+                  maven { url "https://chaquo.com/maven" }
+              }
+          }
+          dependencyResolutionManagement {
+              repositories {
+                  google()
+                  mavenCentral()
+                  maven { url "https://chaquo.com/maven" }
+              }
+          }
+          rootProject.name = "NobetTakvimi"
+          include ':app'
+          EOF
+
+          cat > build.gradle <<'EOF'
+          plugins {
+              id 'com.android.application' version '8.7.3' apply false
+              id 'com.chaquo.python' version '16.1.0' apply false
+          }
+          EOF
+
+          cat > gradle.properties <<'EOF'
+          org.gradle.jvmargs=-Xmx3g -Dfile.encoding=UTF-8
+          android.useAndroidX=true
+          android.nonTransitiveRClass=true
+          EOF
+
+          cat > app/build.gradle <<'EOF'
+          plugins {
+              id 'com.android.application'
+              id 'com.chaquo.python'
+          }
+
+          android {
+              namespace 'tr.nobet.app'
+              compileSdk 34
+
+              defaultConfig {
+                  applicationId 'tr.nobet.app'
+                  minSdk 29
+                  targetSdk 34
+                  versionCode 1
+                  versionName '1.0'
+                  ndk {
+                      abiFilters 'arm64-v8a', 'armeabi-v7a'
+                  }
+              }
+
+              compileOptions {
+                  sourceCompatibility JavaVersion.VERSION_17
+                  targetCompatibility JavaVersion.VERSION_17
+                  encoding 'UTF-8'
+              }
+          }
+
+          chaquopy {
+              defaultConfig {
+                  version = '3.11'
+                  pip {
+                      install 'cryptography'
+                      install 'charset-normalizer'
+                      install 'Pillow'
+                      install 'openpyxl==3.1.5'
+                      install 'reportlab==5.0.1'
+                  }
+              }
+          }
+          EOF
+
+      - name: Android uygulama dosyalarini olustur (ekran + Python koprusu)
+        run: |
+          cat > app/src/main/AndroidManifest.xml <<'EOF'
+          <?xml version="1.0" encoding="utf-8"?>
+          <manifest xmlns:android="http://schemas.android.com/apk/res/android">
+              <application
+                  android:label="Nöbet Takvimi"
+                  android:allowBackup="false"
+                  android:largeHeap="true"
+                  android:theme="@android:style/Theme.DeviceDefault.Light.NoActionBar">
+                  <activity
+                      android:name=".MainActivity"
+                      android:exported="true"
+                      android:configChanges="orientation|screenSize|keyboardHidden|screenLayout">
+                      <intent-filter>
+                          <action android:name="android.intent.action.MAIN" />
+                          <category android:name="android.intent.category.LAUNCHER" />
+                      </intent-filter>
+                  </activity>
+              </application>
+          </manifest>
+          EOF
+
+          cat > app/src/main/python/app_main.py <<'EOF'
+          # -*- coding: utf-8 -*-
+          # Android ekranindan cagrilir; senin iki scriptinin main() fonksiyonlarini aynen calistirir.
+          import contextlib
+          import glob
+          import io
+          import json
+          import os
+          import shutil
+          import sys
+          import traceback
+
+
+          def _is_roster(path):
+              try:
+                  import pdfplumber
+                  with pdfplumber.open(path) as pdf:
+                      t = (pdf.pages[0].extract_text() or "").upper()
+                  return "GÜNLÜK" in t or "GUNLUK" in t
+              except Exception:
+                  return False
+
+
+          def _stage(title, fn):
+              print("=== " + title + " ===")
+              try:
+                  fn()
+                  return True
+              except SystemExit as e:
+                  print("HATA:", e)
+              except Exception:
+                  traceback.print_exc()
+              return False
+
+
+          def run(roster, names, outdir, fontdir):
+              buf = io.StringIO()
+              old_cwd = os.getcwd()
+              with contextlib.redirect_stdout(buf), contextlib.redirect_stderr(buf):
+                  try:
+                      shutil.rmtree(outdir, ignore_errors=True)
+                      os.makedirs(outdir)
+                      if not _is_roster(roster) and _is_roster(names):
+                          roster, names = names, roster
+                          print("Not: iki PDF ters sirayla secilmis, otomatik duzeltildi.")
+                      import nobet_pipeline as P
+                      P.find_font_dir = lambda: fontdir
+
+                      def stage1():
+                          sys.argv = ["nobet_pipeline", roster, names, outdir]
+                          P.main()
+
+                      def stage2():
+                          import nobet_analiz as A
+                          os.chdir(outdir)
+                          sys.argv = ["nobet_analiz", roster, names]
+                          A.main()
+
+                      _stage("1/2 Gorev listesi: Excel + PDF + takvim", stage1)
+                      print()
+                      _stage("2/2 Nobet analizi: kisi / nokta sayimi", stage2)
+                  except Exception:
+                      traceback.print_exc()
+                  finally:
+                      os.chdir(old_cwd)
+              files = []
+              for ext in ("html", "pdf", "xlsx"):
+                  files += sorted(glob.glob(os.path.join(outdir, "*." + ext)))
+              return json.dumps({"ok": bool(files), "log": buf.getvalue(), "files": files}, ensure_ascii=False)
+          EOF
+
+          cat > app/src/main/java/tr/nobet/app/MainActivity.java <<'EOF'
+          package tr.nobet.app;
+
+          import android.app.Activity;
+          import android.app.Dialog;
+          import android.content.ContentValues;
+          import android.content.Intent;
+          import android.database.Cursor;
+          import android.graphics.Color;
+          import android.graphics.Typeface;
+          import android.net.Uri;
+          import android.os.Bundle;
+          import android.os.Environment;
+          import android.os.Handler;
+          import android.os.Looper;
+          import android.provider.MediaStore;
+          import android.provider.OpenableColumns;
+          import android.view.ViewGroup;
+          import android.webkit.WebView;
+          import android.widget.Button;
+          import android.widget.LinearLayout;
+          import android.widget.ScrollView;
+          import android.widget.TextView;
+          import android.widget.Toast;
+
+          import com.chaquo.python.PyObject;
+          import com.chaquo.python.Python;
+          import com.chaquo.python.android.AndroidPlatform;
+
+          import org.json.JSONArray;
+          import org.json.JSONObject;
+
+          import java.io.ByteArrayOutputStream;
+          import java.io.File;
+          import java.io.FileInputStream;
+          import java.io.FileOutputStream;
+          import java.io.InputStream;
+          import java.io.OutputStream;
+          import java.io.PrintWriter;
+          import java.io.StringWriter;
+
+          public class MainActivity extends Activity {
+              private static final int REQ_GOREV = 1;
+              private static final int REQ_ISIM = 2;
+              private static final String NAVY = "#12295A";
+              private static final String BLUE = "#2F6DB5";
+              private static final String ORANGE = "#E8962E";
+
+              private Uri gorevUri;
+              private Uri isimUri;
+              private TextView tvGorev;
+              private TextView tvIsim;
+              private TextView tvLog;
+              private Button btnRun;
+              private LinearLayout resultBox;
+              private final Handler ui = new Handler(Looper.getMainLooper());
+
+              private int dp(int v) {
+                  return (int) (v * getResources().getDisplayMetrics().density + 0.5f);
+              }
+
+              private TextView text(String s, int sp, boolean bold) {
+                  TextView t = new TextView(this);
+                  t.setText(s);
+                  t.setTextSize(sp);
+                  t.setTextColor(Color.parseColor("#16203A"));
+                  if (bold) {
+                      t.setTypeface(t.getTypeface(), Typeface.BOLD);
+                  }
+                  t.setPadding(0, dp(6), 0, dp(6));
+                  return t;
+              }
+
+              private Button button(String s, String color) {
+                  Button b = new Button(this);
+                  b.setText(s);
+                  b.setAllCaps(false);
+                  b.setTextColor(Color.WHITE);
+                  b.setBackgroundColor(Color.parseColor(color));
+                  LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(
+                          ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+                  lp.setMargins(0, dp(6), 0, dp(6));
+                  b.setLayoutParams(lp);
+                  return b;
+              }
+
+              @Override
+              protected void onCreate(Bundle saved) {
+                  super.onCreate(saved);
+                  if (!Python.isStarted()) {
+                      Python.start(new AndroidPlatform(this));
+                  }
+
+                  ScrollView sv = new ScrollView(this);
+                  sv.setBackgroundColor(Color.parseColor("#F6F7FB"));
+                  LinearLayout col = new LinearLayout(this);
+                  col.setOrientation(LinearLayout.VERTICAL);
+                  col.setPadding(dp(16), dp(24), dp(16), dp(32));
+                  sv.addView(col);
+
+                  col.addView(text("Nöbet Takvimi", 26, true));
+                  col.addView(text("Her ay iki PDF'i seç; Excel, PDF ve kişi takvimi otomatik hazırlanır.", 14, false));
+
+                  Button b1 = button("1) Günlük Görev Listesi PDF'ini seç", NAVY);
+                  tvGorev = text("Seçilmedi", 13, false);
+                  Button b2 = button("2) Kod - Ad Soyad ve H.T. Listesi PDF'ini seç", NAVY);
+                  tvIsim = text("Seçilmedi", 13, false);
+                  btnRun = button("Hazırla", ORANGE);
+                  resultBox = new LinearLayout(this);
+                  resultBox.setOrientation(LinearLayout.VERTICAL);
+                  tvLog = text("", 11, false);
+                  tvLog.setTypeface(Typeface.MONOSPACE);
+                  tvLog.setTextIsSelectable(true);
+
+                  col.addView(b1);
+                  col.addView(tvGorev);
+                  col.addView(b2);
+                  col.addView(tvIsim);
+                  col.addView(btnRun);
+                  col.addView(resultBox);
+                  col.addView(tvLog);
+
+                  b1.setOnClickListener(v -> pick(REQ_GOREV));
+                  b2.setOnClickListener(v -> pick(REQ_ISIM));
+                  btnRun.setOnClickListener(v -> run());
+                  setContentView(sv);
+              }
+
+              private void pick(int req) {
+                  Intent i = new Intent(Intent.ACTION_OPEN_DOCUMENT);
+                  i.addCategory(Intent.CATEGORY_OPENABLE);
+                  i.setType("*/*");
+                  i.putExtra(Intent.EXTRA_MIME_TYPES, new String[]{"application/pdf", "application/octet-stream"});
+                  startActivityForResult(i, req);
+              }
+
+              @Override
+              protected void onActivityResult(int req, int res, Intent data) {
+                  super.onActivityResult(req, res, data);
+                  if (res != RESULT_OK || data == null || data.getData() == null) {
+                      return;
+                  }
+                  Uri u = data.getData();
+                  String name = displayName(u);
+                  if (req == REQ_GOREV) {
+                      gorevUri = u;
+                      tvGorev.setText(name);
+                  } else if (req == REQ_ISIM) {
+                      isimUri = u;
+                      tvIsim.setText(name);
+                  }
+              }
+
+              private String displayName(Uri u) {
+                  String n = "seçildi";
+                  try (Cursor c = getContentResolver().query(u, null, null, null, null)) {
+                      if (c != null && c.moveToFirst()) {
+                          int ix = c.getColumnIndex(OpenableColumns.DISPLAY_NAME);
+                          if (ix >= 0) {
+                              n = c.getString(ix);
+                          }
+                      }
+                  } catch (Exception ignored) {
+                  }
+                  return n;
+              }
+
+              private void pipe(InputStream in, OutputStream out) throws Exception {
+                  byte[] buf = new byte[65536];
+                  int n;
+                  while ((n = in.read(buf)) > 0) {
+                      out.write(buf, 0, n);
+                  }
+              }
+
+              private File copyUri(Uri u, File dst) throws Exception {
+                  try (InputStream in = getContentResolver().openInputStream(u);
+                       OutputStream out = new FileOutputStream(dst)) {
+                      pipe(in, out);
+                  }
+                  return dst;
+              }
+
+              private String prepareFonts() throws Exception {
+                  File dir = new File(getFilesDir(), "fonts");
+                  dir.mkdirs();
+                  String[] names = {"DejaVuSans.ttf", "DejaVuSans-Bold.ttf", "DejaVuSans-Oblique.ttf"};
+                  for (String n : names) {
+                      File f = new File(dir, n);
+                      if (f.exists() && f.length() > 0) {
+                          continue;
+                      }
+                      try (InputStream in = getAssets().open("fonts/" + n);
+                           OutputStream out = new FileOutputStream(f)) {
+                          pipe(in, out);
+                      }
+                  }
+                  return dir.getAbsolutePath() + "/";
+              }
+
+              private void run() {
+                  if (gorevUri == null || isimUri == null) {
+                      Toast.makeText(this, "Önce iki PDF'i de seç", Toast.LENGTH_SHORT).show();
+                      return;
+                  }
+                  btnRun.setEnabled(false);
+                  resultBox.removeAllViews();
+                  tvLog.setText("Çalışıyor, 30-90 saniye sürebilir...\n");
+                  final Uri g = gorevUri;
+                  final Uri n = isimUri;
+                  new Thread(() -> {
+                      String json;
+                      try {
+                          File dir = getCacheDir();
+                          File gf = copyUri(g, new File(dir, "gorev.pdf"));
+                          File nf = copyUri(n, new File(dir, "isim.pdf"));
+                          String fonts = prepareFonts();
+                          File out = new File(dir, "cikti");
+                          PyObject mod = Python.getInstance().getModule("app_main");
+                          json = mod.callAttr("run", gf.getAbsolutePath(), nf.getAbsolutePath(),
+                                  out.getAbsolutePath(), fonts).toString();
+                      } catch (Throwable t) {
+                          json = errorJson(t);
+                      }
+                      final String res = json;
+                      ui.post(() -> showResult(res));
+                  }).start();
+              }
+
+              private String errorJson(Throwable t) {
+                  StringWriter sw = new StringWriter();
+                  t.printStackTrace(new PrintWriter(sw));
+                  try {
+                      JSONObject o = new JSONObject();
+                      o.put("ok", false);
+                      o.put("log", "HATA:\n" + sw.toString());
+                      o.put("files", new JSONArray());
+                      return o.toString();
+                  } catch (Exception e) {
+                      return "{\"ok\":false,\"log\":\"hata\",\"files\":[]}";
+                  }
+              }
+
+              private void showResult(String json) {
+                  btnRun.setEnabled(true);
+                  try {
+                      JSONObject o = new JSONObject(json);
+                      tvLog.setText(o.getString("log"));
+                      if (!o.getBoolean("ok")) {
+                          Toast.makeText(this, "Hata oluştu, aşağıdaki günlüğe bak", Toast.LENGTH_LONG).show();
+                          return;
+                      }
+                      resultBox.addView(text("Hazır. Dosyalar İndirilenler/NobetTakvimi klasörüne de kaydedildi.", 14, true));
+                      JSONArray files = o.getJSONArray("files");
+                      for (int i = 0; i < files.length(); i++) {
+                          File f = new File(files.getString(i));
+                          String mime = mimeOf(f.getName());
+                          Uri saved = saveToDownloads(f, mime);
+                          addOpenButton(f, mime, saved);
+                      }
+                  } catch (Exception e) {
+                      tvLog.setText(tvLog.getText() + "\n" + e);
+                  }
+              }
+
+              private String mimeOf(String name) {
+                  String n = name.toLowerCase();
+                  if (n.endsWith(".xlsx")) {
+                      return "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet";
+                  }
+                  if (n.endsWith(".pdf")) {
+                      return "application/pdf";
+                  }
+                  return "text/html";
+              }
+
+              private Uri saveToDownloads(File f, String mime) {
+                  try {
+                      ContentValues cv = new ContentValues();
+                      cv.put(MediaStore.MediaColumns.DISPLAY_NAME, f.getName());
+                      cv.put(MediaStore.MediaColumns.MIME_TYPE, mime);
+                      cv.put(MediaStore.MediaColumns.RELATIVE_PATH, Environment.DIRECTORY_DOWNLOADS + "/NobetTakvimi");
+                      Uri u = getContentResolver().insert(MediaStore.Downloads.EXTERNAL_CONTENT_URI, cv);
+                      if (u == null) {
+                          return null;
+                      }
+                      try (InputStream in = new FileInputStream(f);
+                           OutputStream out = getContentResolver().openOutputStream(u)) {
+                          pipe(in, out);
+                      }
+                      return u;
+                  } catch (Exception e) {
+                      return null;
+                  }
+              }
+
+              private void addOpenButton(final File f, final String mime, final Uri saved) {
+                  final String n = f.getName();
+                  String label;
+                  if (n.endsWith(".html")) {
+                      label = "Kişi nöbet takvimi (aç)";
+                  } else if (n.endsWith(".pdf")) {
+                      label = "Görev listesi PDF (aç)";
+                  } else if (n.contains("Analiz")) {
+                      label = "Nöbet analizi Excel (aç)";
+                  } else {
+                      label = "Görev listesi Excel (aç)";
+                  }
+                  Button b = button(label, BLUE);
+                  b.setOnClickListener(v -> {
+                      if (n.endsWith(".html")) {
+                          showHtml(f);
+                          return;
+                      }
+                      if (saved == null) {
+                          Toast.makeText(this, "Dosya kaydedilemedi", Toast.LENGTH_LONG).show();
+                          return;
+                      }
+                      try {
+                          Intent i = new Intent(Intent.ACTION_VIEW);
+                          i.setDataAndType(saved, mime);
+                          i.addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION);
+                          startActivity(Intent.createChooser(i, "Aç"));
+                      } catch (Exception e) {
+                          Toast.makeText(this, "Bu dosyayı açacak uygulama yok", Toast.LENGTH_LONG).show();
+                      }
+                  });
+                  resultBox.addView(b);
+              }
+
+              private void showHtml(File f) {
+                  try {
+                      ByteArrayOutputStream bo = new ByteArrayOutputStream();
+                      try (InputStream in = new FileInputStream(f)) {
+                          pipe(in, bo);
+                      }
+                      String html = bo.toString("UTF-8");
+                      WebView w = new WebView(this);
+                      w.getSettings().setJavaScriptEnabled(true);
+                      w.loadDataWithBaseURL(null, html, "text/html", "UTF-8", null);
+                      Dialog d = new Dialog(this, android.R.style.Theme_DeviceDefault_Light_NoActionBar);
+                      d.setContentView(w);
+                      d.show();
+                      if (d.getWindow() != null) {
+                          d.getWindow().setLayout(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT);
+                      }
+                  } catch (Exception e) {
+                      Toast.makeText(this, "Takvim açılamadı: " + e, Toast.LENGTH_LONG).show();
+                  }
+              }
+          }
+          EOF
+
+      - name: APK derle
+        run: gradle assembleDebug --no-daemon --stacktrace
+
+      - name: APK dosyasini adlandir
+        run: |
+          cp app/build/outputs/apk/debug/app-debug.apk NobetTakvimi.apk
+          ls -lh NobetTakvimi.apk
+
+      - name: APK'yi Artifact olarak yukle (Actions sayfasindan indirilir)
+        uses: actions/upload-artifact@v4
+        with:
+          name: NobetTakvimi-APK
+          path: NobetTakvimi.apk
+
+      - name: APK'yi Release olarak yayinla (telefondan zip'siz dogrudan indirilir)
+        continue-on-error: true
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: son-surum
+          name: Son surum (APK)
+          body: "En son derlenen Nöbet Takvimi uygulaması. NobetTakvimi.apk dosyasını indirip kur."
+          files: NobetTakvimi.apk
+          make_latest: true
