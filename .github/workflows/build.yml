@@ -194,7 +194,7 @@ jobs:
 
           cat > app/src/main/python/app_main.py <<'EOF'
           # -*- coding: utf-8 -*-
-          # Android ekranindan cagrilir; senin iki scriptinin main() fonksiyonlarini aynen calistirir.
+          # Android ekranindan cagrilir; script fonksiyonlarini calistirir.
           import contextlib
           import glob
           import io
@@ -204,15 +204,39 @@ jobs:
           import sys
           import traceback
 
+          SITE_AD = {"yerleske": "Yerleşke", "hastane": "Hastane", "fakulte": "Fakülte"}
 
-          def _is_roster(path):
+
+          def _first_page_text(path):
               try:
                   import pdfplumber
                   with pdfplumber.open(path) as pdf:
-                      t = (pdf.pages[0].extract_text() or "").upper()
-                  return "GÜNLÜK" in t or "GUNLUK" in t
+                      return (pdf.pages[0].extract_text() or "")
               except Exception:
-                  return False
+                  return ""
+
+
+          def _is_roster(text):
+              t = text.upper()
+              return "GÜNLÜK" in t or "GUNLUK" in t
+
+
+          def _site_of(text):
+              """Basligi (AKDENIZ UNIVERSITESI <...> KORUMA VE ...) okuyup liste turunu bulur; bulamazsa None."""
+              import re
+              t = text.upper().replace("İ", "I").replace("Ü", "U").replace("Ğ", "G").replace("Ş", "S").replace("Ö", "O").replace("Ç", "C")
+              t = re.sub(r"\s+", " ", t)
+              m = re.search(r"UNIVERSITESI (.{2,40}?) KORUMA VE", t)
+              if not m:
+                  return None
+              k = m.group(1)
+              if "HASTANE" in k:
+                  return "hastane"
+              if "FAKULTE" in k:
+                  return "fakulte"
+              if "YERLESKE" in k:
+                  return "yerleske"
+              return None
 
 
           def _stage(title, fn):
@@ -227,46 +251,93 @@ jobs:
               return False
 
 
-          def run(roster, names, outdir, fontdir):
+          def run(names, yer, has, fak, outdir, fontdir, datadir):
               buf = io.StringIO()
               old_cwd = os.getcwd()
+              result = []
               with contextlib.redirect_stdout(buf), contextlib.redirect_stderr(buf):
                   try:
                       shutil.rmtree(outdir, ignore_errors=True)
                       os.makedirs(outdir)
-                      if not _is_roster(roster) and _is_roster(names):
-                          roster, names = names, roster
-                          print("Not: iki PDF ters sirayla secilmis, otomatik duzeltildi.")
                       import nobet_pipeline as P
                       P.find_font_dir = lambda: fontdir
+                      picked = {}
+                      for slot, path in (("yerleske", yer), ("hastane", has), ("fakulte", fak)):
+                          if path:
+                              picked[slot] = path
+                      # isim listesi yanlislikla bir gorev listesiyle karismis mi?
+                      tn = _first_page_text(names)
+                      if _is_roster(tn):
+                          for slot, path in list(picked.items()):
+                              if not _is_roster(_first_page_text(path)):
+                                  picked[slot], names = names, path
+                                  print("Not: isim listesi ile bir gorev listesi ters secilmis, otomatik duzeltildi.")
+                                  break
+                      # her gorev listesi gercekte hangi liste? (yanlis dugmeye secilmisse duzelt)
+                      final = {}
+                      for slot, path in picked.items():
+                          real = _site_of(_first_page_text(path)) or slot
+                          if real != slot:
+                              print("Not: " + SITE_AD[slot] + " dugmesine " + SITE_AD[real] + " listesi secilmis, otomatik duzeltildi.")
+                          final[real] = path
+                      people = P.parse_people(names)
+                      print("Isim sayisi:", len(people))
+                      new_data = {}
+                      for site in ("yerleske", "hastane", "fakulte"):
+                          if site not in final:
+                              continue
+                          holder = {}
 
-                      def stage1():
-                          sys.argv = ["nobet_pipeline", roster, names, outdir]
-                          P.main()
+                          def one(site=site, holder=holder):
+                              holder["r"] = P.run_site(site, final[site], people, outdir)
 
-                      def stage2():
-                          import nobet_analiz as A
-                          os.chdir(outdir)
-                          sys.argv = ["nobet_analiz", roster, names]
-                          A.main()
+                          ok = _stage(SITE_AD[site] + " listesi", one)
+                          files = []
+                          if ok:
+                              r = holder["r"]
+                              new_data[site] = r["data"]
+                              files = list(r["files"])
+                              if site == "yerleske":
+                                  def analiz():
+                                      import nobet_analiz as A
+                                      os.chdir(outdir)
+                                      sys.argv = ["nobet_analiz", final[site], names]
+                                      A.main()
 
-                      _stage("1/2 Gorev listesi: Excel + PDF + takvim", stage1)
-                      print()
-                      _stage("2/2 Nobet analizi: kisi / nokta sayimi", stage2)
+                                  _stage("Yerleske nobet analizi", analiz)
+                                  os.chdir(old_cwd)
+                                  for f in sorted(glob.glob(os.path.join(outdir, "*Nobet_Analiz.xlsx"))):
+                                      b = os.path.basename(f)
+                                      if not (b.startswith("Hastane_") or b.startswith("Fakulte_")):
+                                          files.append(f)
+                          result.append({"site": site, "ad": SITE_AD[site], "files": files})
+                          print()
+                      if new_data:
+                          P.save_data(datadir, new_data, people)
                   except Exception:
                       traceback.print_exc()
                   finally:
                       os.chdir(old_cwd)
-              files = []
-              for ext in ("html", "pdf", "xlsx"):
-                  files += sorted(glob.glob(os.path.join(outdir, "*." + ext)))
-              return json.dumps({"ok": bool(files), "log": buf.getvalue(), "files": files}, ensure_ascii=False)
+              result = [r for r in result if r["files"]]
+              return json.dumps({"ok": bool(result), "log": buf.getvalue(), "sites": result}, ensure_ascii=False)
+
+
+          def gun(datadir, site, date_iso):
+              import nobet_pipeline as P
+              return json.dumps(P.day_view(datadir, site, date_iso), ensure_ascii=False)
+
+
+          def paylas(kind, datadir, site, date_iso, outdir, fontdir):
+              import nobet_pipeline as P
+              P.find_font_dir = lambda: fontdir
+              return P.make_share(kind, datadir, site, date_iso, outdir)
           EOF
 
           cat > app/src/main/java/tr/nobet/app/MainActivity.java <<'EOF'
           package tr.nobet.app;
 
           import android.app.Activity;
+          import android.app.DatePickerDialog;
           import android.app.Dialog;
           import android.content.ContentValues;
           import android.content.Intent;
@@ -303,22 +374,39 @@ jobs:
           import java.io.OutputStream;
           import java.io.PrintWriter;
           import java.io.StringWriter;
+          import java.util.Calendar;
+          import java.util.Locale;
 
           public class MainActivity extends Activity {
-              private static final int REQ_GOREV = 1;
-              private static final int REQ_ISIM = 2;
+              private static final int REQ_NAMES = 1;
+              private static final int REQ_YER = 2;
+              private static final int REQ_HAS = 3;
+              private static final int REQ_FAK = 4;
               private static final String NAVY = "#12295A";
               private static final String BLUE = "#2F6DB5";
               private static final String ORANGE = "#E8962E";
+              private static final String GREEN = "#2E7D5B";
+              private static final String[] SITE_KEYS = {"yerleske", "hastane", "fakulte"};
+              private static final String[] SITE_NAMES = {"Yerleşke", "Hastane", "Fakülte"};
 
-              private Uri gorevUri;
-              private Uri isimUri;
-              private TextView tvGorev;
-              private TextView tvIsim;
+              private Uri namesUri;
+              private Uri yerUri;
+              private Uri hasUri;
+              private Uri fakUri;
+              private TextView tvNames;
+              private TextView tvYer;
+              private TextView tvHas;
+              private TextView tvFak;
               private TextView tvLog;
               private Button btnRun;
               private LinearLayout resultBox;
               private final Handler ui = new Handler(Looper.getMainLooper());
+
+              private String todaySite = "yerleske";
+              private String todayDate = "";
+              private TextView todayText;
+              private Button todayDateBtn;
+              private final Button[] siteBtns = new Button[3];
 
               private int dp(int v) {
                   return (int) (v * getResources().getDisplayMetrics().density + 0.5f);
@@ -364,12 +452,20 @@ jobs:
                   sv.addView(col);
 
                   col.addView(text("Nöbet Takvimi", 26, true));
-                  col.addView(text("Her ay iki PDF'i seç; Excel, PDF ve kişi takvimi otomatik hazırlanır.", 14, false));
+                  col.addView(text("Her ay PDF'leri seç; Excel, PDF ve kişi takvimi otomatik hazırlanır. Hastane ve Fakülte isteğe bağlı.", 14, false));
 
-                  Button b1 = button("1) Günlük Görev Listesi PDF'ini seç", NAVY);
-                  tvGorev = text("Seçilmedi", 13, false);
-                  Button b2 = button("2) Kod - Ad Soyad ve H.T. Listesi PDF'ini seç", NAVY);
-                  tvIsim = text("Seçilmedi", 13, false);
+                  Button bToday = button("Bugün kim nerede çalışıyor?", GREEN);
+                  bToday.setOnClickListener(v -> showToday());
+                  col.addView(bToday);
+
+                  Button b0 = button("1) İsim ve Kod listesi PDF'ini seç", NAVY);
+                  tvNames = text("Seçilmedi", 13, false);
+                  Button b1 = button("2) Yerleşke görev listesi PDF'ini seç", NAVY);
+                  tvYer = text("Seçilmedi", 13, false);
+                  Button b2 = button("3) Hastane görev listesi PDF'ini seç (isteğe bağlı)", NAVY);
+                  tvHas = text("Seçilmedi", 13, false);
+                  Button b3 = button("4) Fakülte görev listesi PDF'ini seç (isteğe bağlı)", NAVY);
+                  tvFak = text("Seçilmedi", 13, false);
                   btnRun = button("Hazırla", ORANGE);
                   resultBox = new LinearLayout(this);
                   resultBox.setOrientation(LinearLayout.VERTICAL);
@@ -377,16 +473,22 @@ jobs:
                   tvLog.setTypeface(Typeface.MONOSPACE);
                   tvLog.setTextIsSelectable(true);
 
+                  col.addView(b0);
+                  col.addView(tvNames);
                   col.addView(b1);
-                  col.addView(tvGorev);
+                  col.addView(tvYer);
                   col.addView(b2);
-                  col.addView(tvIsim);
+                  col.addView(tvHas);
+                  col.addView(b3);
+                  col.addView(tvFak);
                   col.addView(btnRun);
                   col.addView(resultBox);
                   col.addView(tvLog);
 
-                  b1.setOnClickListener(v -> pick(REQ_GOREV));
-                  b2.setOnClickListener(v -> pick(REQ_ISIM));
+                  b0.setOnClickListener(v -> pick(REQ_NAMES));
+                  b1.setOnClickListener(v -> pick(REQ_YER));
+                  b2.setOnClickListener(v -> pick(REQ_HAS));
+                  b3.setOnClickListener(v -> pick(REQ_FAK));
                   btnRun.setOnClickListener(v -> run());
                   setContentView(sv);
               }
@@ -407,12 +509,18 @@ jobs:
                   }
                   Uri u = data.getData();
                   String name = displayName(u);
-                  if (req == REQ_GOREV) {
-                      gorevUri = u;
-                      tvGorev.setText(name);
-                  } else if (req == REQ_ISIM) {
-                      isimUri = u;
-                      tvIsim.setText(name);
+                  if (req == REQ_NAMES) {
+                      namesUri = u;
+                      tvNames.setText(name);
+                  } else if (req == REQ_YER) {
+                      yerUri = u;
+                      tvYer.setText(name);
+                  } else if (req == REQ_HAS) {
+                      hasUri = u;
+                      tvHas.setText(name);
+                  } else if (req == REQ_FAK) {
+                      fakUri = u;
+                      tvFak.setText(name);
                   }
               }
 
@@ -446,6 +554,13 @@ jobs:
                   return dst;
               }
 
+              private String copyOrEmpty(Uri u, String name) throws Exception {
+                  if (u == null) {
+                      return "";
+                  }
+                  return copyUri(u, new File(getCacheDir(), name)).getAbsolutePath();
+              }
+
               private String prepareFonts() throws Exception {
                   File dir = new File(getFilesDir(), "fonts");
                   dir.mkdirs();
@@ -463,27 +578,31 @@ jobs:
                   return dir.getAbsolutePath() + "/";
               }
 
+              private String dataDir() {
+                  File d = new File(getFilesDir(), "veri");
+                  d.mkdirs();
+                  return d.getAbsolutePath();
+              }
+
               private void run() {
-                  if (gorevUri == null || isimUri == null) {
-                      Toast.makeText(this, "Önce iki PDF'i de seç", Toast.LENGTH_SHORT).show();
+                  if (namesUri == null || yerUri == null) {
+                      Toast.makeText(this, "En az İsim listesini ve Yerleşke listesini seç", Toast.LENGTH_SHORT).show();
                       return;
                   }
                   btnRun.setEnabled(false);
                   resultBox.removeAllViews();
-                  tvLog.setText("Çalışıyor, 30-90 saniye sürebilir...\n");
-                  final Uri g = gorevUri;
-                  final Uri n = isimUri;
+                  tvLog.setText("Çalışıyor, birkaç dakika sürebilir...\n");
                   new Thread(() -> {
                       String json;
                       try {
-                          File dir = getCacheDir();
-                          File gf = copyUri(g, new File(dir, "gorev.pdf"));
-                          File nf = copyUri(n, new File(dir, "isim.pdf"));
+                          String nf = copyOrEmpty(namesUri, "isim.pdf");
+                          String yf = copyOrEmpty(yerUri, "yerleske.pdf");
+                          String hf = copyOrEmpty(hasUri, "hastane.pdf");
+                          String ff = copyOrEmpty(fakUri, "fakulte.pdf");
                           String fonts = prepareFonts();
-                          File out = new File(dir, "cikti");
+                          File out = new File(getCacheDir(), "cikti");
                           PyObject mod = Python.getInstance().getModule("app_main");
-                          json = mod.callAttr("run", gf.getAbsolutePath(), nf.getAbsolutePath(),
-                                  out.getAbsolutePath(), fonts).toString();
+                          json = mod.callAttr("run", nf, yf, hf, ff, out.getAbsolutePath(), fonts, dataDir()).toString();
                       } catch (Throwable t) {
                           json = errorJson(t);
                       }
@@ -499,10 +618,10 @@ jobs:
                       JSONObject o = new JSONObject();
                       o.put("ok", false);
                       o.put("log", "HATA:\n" + sw.toString());
-                      o.put("files", new JSONArray());
+                      o.put("sites", new JSONArray());
                       return o.toString();
                   } catch (Exception e) {
-                      return "{\"ok\":false,\"log\":\"hata\",\"files\":[]}";
+                      return "{\"ok\":false,\"log\":\"hata\",\"sites\":[]}";
                   }
               }
 
@@ -516,12 +635,18 @@ jobs:
                           return;
                       }
                       resultBox.addView(text("Hazır. Dosyalar İndirilenler/NobetTakvimi klasörüne de kaydedildi.", 14, true));
-                      JSONArray files = o.getJSONArray("files");
-                      for (int i = 0; i < files.length(); i++) {
-                          File f = new File(files.getString(i));
-                          String mime = mimeOf(f.getName());
-                          Uri saved = saveToDownloads(f, mime);
-                          addOpenButton(f, mime, saved);
+                      JSONArray sites = o.getJSONArray("sites");
+                      for (int s = 0; s < sites.length(); s++) {
+                          JSONObject so = sites.getJSONObject(s);
+                          String ad = so.getString("ad");
+                          resultBox.addView(text(ad, 18, true));
+                          JSONArray files = so.getJSONArray("files");
+                          for (int i = 0; i < files.length(); i++) {
+                              File f = new File(files.getString(i));
+                              String mime = mimeOf(f.getName());
+                              Uri saved = saveToDownloads(f, mime);
+                              addOpenButton(ad, f, mime, saved);
+                          }
                       }
                   } catch (Exception e) {
                       tvLog.setText(tvLog.getText() + "\n" + e);
@@ -535,6 +660,9 @@ jobs:
                   }
                   if (n.endsWith(".pdf")) {
                       return "application/pdf";
+                  }
+                  if (n.endsWith(".png")) {
+                      return "image/png";
                   }
                   return "text/html";
               }
@@ -559,17 +687,17 @@ jobs:
                   }
               }
 
-              private void addOpenButton(final File f, final String mime, final Uri saved) {
+              private void addOpenButton(String ad, final File f, final String mime, final Uri saved) {
                   final String n = f.getName();
                   String label;
                   if (n.endsWith(".html")) {
-                      label = "Kişi nöbet takvimi (aç)";
+                      label = ad + " – kişi nöbet takvimi (aç)";
                   } else if (n.endsWith(".pdf")) {
-                      label = "Görev listesi PDF (aç)";
+                      label = ad + " – görev listesi PDF (aç)";
                   } else if (n.contains("Analiz")) {
-                      label = "Nöbet analizi Excel (aç)";
+                      label = ad + " – nöbet analizi Excel (aç)";
                   } else {
-                      label = "Görev listesi Excel (aç)";
+                      label = ad + " – görev listesi Excel (aç)";
                   }
                   Button b = button(label, BLUE);
                   b.setOnClickListener(v -> {
@@ -611,6 +739,141 @@ jobs:
                       }
                   } catch (Exception e) {
                       Toast.makeText(this, "Takvim açılamadı: " + e, Toast.LENGTH_LONG).show();
+                  }
+              }
+
+              // ------------------------------------------------------------ BUGÜN EKRANI
+              private void showToday() {
+                  Calendar c = Calendar.getInstance();
+                  todayDate = String.format(Locale.US, "%04d-%02d-%02d",
+                          c.get(Calendar.YEAR), c.get(Calendar.MONTH) + 1, c.get(Calendar.DAY_OF_MONTH));
+
+                  ScrollView sv = new ScrollView(this);
+                  sv.setBackgroundColor(Color.parseColor("#F6F7FB"));
+                  LinearLayout col = new LinearLayout(this);
+                  col.setOrientation(LinearLayout.VERTICAL);
+                  col.setPadding(dp(16), dp(24), dp(16), dp(32));
+                  sv.addView(col);
+
+                  col.addView(text("Bugün kim nerede?", 22, true));
+                  todayDateBtn = button(todayDate, NAVY);
+                  col.addView(todayDateBtn);
+
+                  LinearLayout row = new LinearLayout(this);
+                  row.setOrientation(LinearLayout.HORIZONTAL);
+                  for (int i = 0; i < 3; i++) {
+                      final int idx = i;
+                      Button b = new Button(this);
+                      b.setText(SITE_NAMES[i]);
+                      b.setAllCaps(false);
+                      b.setTextColor(Color.WHITE);
+                      LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f);
+                      lp.setMargins(dp(2), dp(6), dp(2), dp(6));
+                      b.setLayoutParams(lp);
+                      b.setOnClickListener(v -> {
+                          todaySite = SITE_KEYS[idx];
+                          refreshToday();
+                      });
+                      siteBtns[i] = b;
+                      row.addView(b);
+                  }
+                  col.addView(row);
+
+                  Button bImg = button("Resim olarak paylaş", BLUE);
+                  bImg.setOnClickListener(v -> share("png"));
+                  Button bPdf = button("PDF olarak paylaş", BLUE);
+                  bPdf.setOnClickListener(v -> share("pdf"));
+                  col.addView(bImg);
+                  col.addView(bPdf);
+
+                  todayText = text("", 14, false);
+                  todayText.setTextIsSelectable(true);
+                  col.addView(todayText);
+
+                  todayDateBtn.setOnClickListener(v -> {
+                      String[] p = todayDate.split("-");
+                      int y = Integer.parseInt(p[0]);
+                      int m = Integer.parseInt(p[1]) - 1;
+                      int d = Integer.parseInt(p[2]);
+                      new DatePickerDialog(this, (view, yy, mm, dd) -> {
+                          todayDate = String.format(Locale.US, "%04d-%02d-%02d", yy, mm + 1, dd);
+                          refreshToday();
+                      }, y, m, d).show();
+                  });
+
+                  Dialog dlg = new Dialog(this, android.R.style.Theme_DeviceDefault_Light_NoActionBar);
+                  dlg.setContentView(sv);
+                  dlg.show();
+                  if (dlg.getWindow() != null) {
+                      dlg.getWindow().setLayout(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT);
+                  }
+                  refreshToday();
+              }
+
+              private void refreshToday() {
+                  todayDateBtn.setText("Tarih: " + todayDate + "  (değiştirmek için dokun)");
+                  for (int i = 0; i < 3; i++) {
+                      siteBtns[i].setBackgroundColor(Color.parseColor(todaySite.equals(SITE_KEYS[i]) ? ORANGE : NAVY));
+                  }
+                  todayText.setText("Yükleniyor...");
+                  final String site = todaySite;
+                  final String date = todayDate;
+                  new Thread(() -> {
+                      String msg;
+                      try {
+                          PyObject mod = Python.getInstance().getModule("app_main");
+                          String json = mod.callAttr("gun", dataDir(), site, date).toString();
+                          JSONObject o = new JSONObject(json);
+                          msg = o.getBoolean("ok") ? o.getString("text") : o.getString("msg");
+                      } catch (Throwable t) {
+                          msg = "Hata: " + t;
+                      }
+                      final String shown = msg;
+                      ui.post(() -> {
+                          if (site.equals(todaySite) && date.equals(todayDate)) {
+                              todayText.setText(shown);
+                          }
+                      });
+                  }).start();
+              }
+
+              private void share(final String kind) {
+                  final String site = todaySite;
+                  final String date = todayDate;
+                  new Thread(() -> {
+                      String path = "";
+                      try {
+                          PyObject mod = Python.getInstance().getModule("app_main");
+                          File out = new File(getCacheDir(), "paylas");
+                          path = mod.callAttr("paylas", kind, dataDir(), site, date, out.getAbsolutePath(), prepareFonts()).toString();
+                      } catch (Throwable t) {
+                          path = "";
+                      }
+                      final String p = path;
+                      ui.post(() -> doShare(p, kind));
+                  }).start();
+              }
+
+              private void doShare(String path, String kind) {
+                  if (path == null || path.isEmpty()) {
+                      Toast.makeText(this, "Bu tarih için paylaşılacak liste yok", Toast.LENGTH_LONG).show();
+                      return;
+                  }
+                  File f = new File(path);
+                  String mime = kind.equals("png") ? "image/png" : "application/pdf";
+                  Uri u = saveToDownloads(f, mime);
+                  if (u == null) {
+                      Toast.makeText(this, "Dosya hazırlanamadı", Toast.LENGTH_LONG).show();
+                      return;
+                  }
+                  try {
+                      Intent i = new Intent(Intent.ACTION_SEND);
+                      i.setType(mime);
+                      i.putExtra(Intent.EXTRA_STREAM, u);
+                      i.addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION);
+                      startActivity(Intent.createChooser(i, "Paylaş"));
+                  } catch (Exception e) {
+                      Toast.makeText(this, "Paylaşım açılamadı", Toast.LENGTH_LONG).show();
                   }
               }
           }
