@@ -103,7 +103,7 @@ jobs:
           else:
               im = Image.new("RGBA", (512, 512), (0, 0, 0, 0))
               d = ImageDraw.Draw(im)
-              d.ellipse([8, 8, 504, 504], fill=(14, 36, 72, 255), outline=(201, 150, 43, 255), width=16)
+              d.ellipse([8, 8, 504, 504], fill=(14, 36, 72, 255), outline=(255, 255, 255, 255), width=16)
               f = ImageFont.truetype("/usr/share/fonts/truetype/dejavu/DejaVuSans-Bold.ttf", 190)
               w = d.textlength("AÜ", font=f)
               d.text(((512 - w) / 2, 150), "AÜ", font=f, fill=(255, 255, 255, 255))
@@ -115,11 +115,11 @@ jobs:
 
 
           def on_disc(size, disc, inner):
-              """Beyaz yuvarlak zemin uzerine logo: her renkteki logo koyu zeminde de gorunur."""
+              """Altin (turuncu) yuvarlak zemin uzerine logo: koyu zeminde de gorunur."""
               out = Image.new("RGBA", (size, size), (0, 0, 0, 0))
               d = ImageDraw.Draw(out)
               o = (size - disc) // 2
-              d.ellipse([o, o, o + disc, o + disc], fill=(255, 255, 255, 255))
+              d.ellipse([o, o, o + disc, o + disc], fill=(201, 150, 43, 255))
               lg = fit(im, inner)
               out.paste(lg, ((size - lg.width) // 2, (size - lg.height) // 2), lg)
               return out
@@ -318,6 +318,162 @@ jobs:
               return out
 
 
+          _RANGE = None
+
+
+          def _hm(h, m):
+              return int(h) + (int(m) / 60.0 if m else 0.0)
+
+
+          def _aralik(label, title):
+              """Etiketteki (ya da bolum basligindaki) saat araligini (baslangic, bitis) olarak verir; yoksa None."""
+              import re
+              global _RANGE
+              if _RANGE is None:
+                  _RANGE = re.compile(r"(\d{1,2})(?:[.:](\d{2}))?\s*[/\-–]\s*(\d{1,2})(?:[.:](\d{2}))?")
+              for src in (label, title):
+                  for m in _RANGE.finditer(src):
+                      a, b = _hm(m.group(1), m.group(2)), _hm(m.group(3), m.group(4))
+                      if 0 <= a < b <= 24:
+                          return (a, b)
+              return None
+
+
+          def _cakisir(a, b):
+              return a is not None and b is not None and a[0] < b[1] and b[0] < a[1]
+
+
+          def _tr_kucuk(t):
+              return t.replace("İ", "i").replace("I", "ı").lower()
+
+
+          def _ht_gunleri(ht):
+              """'C.tesi/Pzr', 'Çarş./Perş.' gibi hafta tatili metnini hafta gunu numaralarina (Pzt=0 ... Paz=6) cevirir."""
+              import re
+              out = set()
+              for tok in re.split(r"[/\-,\s]+", ht or ""):
+                  t = re.sub(r"[^a-zçğıöşü]", "", _tr_kucuk(tok))
+                  if not t:
+                      continue
+                  if t.startswith(("pazartes", "ptesi", "pt")):
+                      out.add(0)
+                  elif t.startswith(("pazar", "pzr")) or t == "p":
+                      out.add(6)
+                  elif t.startswith(("cumar", "ctesi", "ct")):
+                      out.add(5)
+                  elif t.startswith(("cuma", "cu")):
+                      out.add(4)
+                  elif t.startswith(("sal", "sa")):
+                      out.add(1)
+                  elif t.startswith(("çarş", "çar", "car")):
+                      out.add(2)
+                  elif t.startswith(("perş", "per", "pe")):
+                      out.add(3)
+              return out
+
+
+          def _kontrol_gelismis(new_data, people):
+              """Ayni kisiyi tek satirda toplayip nerelere yazildigini altina siralar.
+              Donus: {'ayni': {site: [..]}, 'capraz': [..], 'art_arda': [..], 'hafta_tatili': [..]}"""
+              import datetime
+              import nobet_pipeline as P
+              ayni = {s: [] for s in new_data}
+              capraz, art_arda = [], []
+              occ = {}          # (site, gun, kod) -> [(bolum no, baslik, etiket, aralik)]
+              for site, S in new_data.items():
+                  for dstr, secs in S["days"].items():
+                      for si, rows in enumerate(secs):
+                          for lab, toks in rows:
+                              for k in toks:
+                                  occ.setdefault((site, int(dstr), k), []).append((si, S["titles"][si], lab, _aralik(lab, S["titles"][si])))
+
+              def kodno(k):
+                  return int(k) if k.isdigit() else 0
+
+              def gun_adi(site, d):
+                  S = new_data[site]
+                  return str(d) + " " + S["month"] + " " + S["daynames"][d - 1]
+
+              def kisi(k):
+                  p = people.get(k)
+                  return (p["isim"] if p else "Kod " + k + " (isim listede yok)") + " (" + k + ")"
+
+              def yer(site, o):
+                  S = new_data[site]
+                  t = "" if S["shorts"][o[0]] == "" else " · " + o[1]
+                  return SITE_AD[site] + t + ": " + o[2]
+
+              # 1) ayni liste icinde ayni gun birden fazla kayit
+              for (site, d, k), L in sorted(occ.items(), key=lambda x: (x[0][1], x[0][0], kodno(x[0][2]))):
+                  if len(L) < 2:
+                      continue
+                  S = new_data[site]
+                  kind = None
+                  for i in range(len(L)):
+                      for j in range(i + 1, len(L)):
+                          a, b = L[i], L[j]
+                          if a[0] == b[0] and S["shorts"][a[0]] != "":
+                              r = "ayni"
+                          elif a[3] is not None and b[3] is not None:
+                              r = "ayni" if _cakisir(a[3], b[3]) else "art"
+                          else:
+                              r = "ayni" if a[0] == b[0] else "art"
+                          if r == "ayni":
+                              kind = "ayni"
+                          elif kind is None:
+                              kind = "art"
+                  if kind is None:
+                      continue
+                  same_sec = all(o[0] == L[0][0] for o in L) and S["shorts"][L[0][0]] != ""
+                  head = gun_adi(site, d) + ((" · " + L[0][1]) if (kind == "ayni" and same_sec) else "")
+                  rows = [("   – " + (o[2] if (kind == "ayni" and same_sec) else yer(site, o))) for o in L]
+                  txt = head + "\n" + kisi(k) + " şuralara yazılmış:\n" + "\n".join(rows)
+                  if kind == "ayni":
+                      if not same_sec:
+                          txt += "\n   ⚠ Saatler çakışıyor"
+                      ayni[site].append(txt)
+                  else:
+                      art_arda.append(SITE_AD[site] + " · " + txt)
+
+              # 2) farkli listelerde ayni gun
+              per = {}
+              for (site, d, k), L in occ.items():
+                  per.setdefault((d, k), {})[site] = L
+              for (d, k), bysite in sorted(per.items(), key=lambda x: (x[0][0], kodno(x[0][1]))):
+                  if len(bysite) < 2:
+                      continue
+                  flat = [(s, o) for s, L in bysite.items() for o in L]
+                  uyari = any(flat[i][0] != flat[j][0] and _cakisir(flat[i][1][3], flat[j][1][3])
+                              for i in range(len(flat)) for j in range(i + 1, len(flat)))
+                  first = next(iter(bysite))
+                  txt = gun_adi(first, d) + "\n" + kisi(k) + " birden fazla listede yazılmış:\n" + "\n".join("   – " + yer(s, o) for s, o in flat)
+                  if uyari:
+                      txt += "\n   ⚠ Saatler çakışıyor"
+                  capraz.append(txt)
+
+              # 3) hafta tatili gununde nobet (uyari)
+              ht = {}
+              for (site, d, k), L in occ.items():
+                  p = people.get(k)
+                  if not p or not p.get("ht"):
+                      continue
+                  S = new_data[site]
+                  try:
+                      mno = list(P.MONTH_LIST).index(S["month"]) + 1
+                      wd = datetime.date(int(S["year"]), mno, d).weekday()
+                  except Exception:
+                      continue
+                  if wd in _ht_gunleri(p["ht"]):
+                      ht.setdefault(k, {}).setdefault(site, []).append(d)
+              hafta = []
+              for k in sorted(ht, key=lambda x: people[x]["isim"]):
+                  lines = [kisi(k) + " · hafta tatili: " + people[k]["ht"]]
+                  for site, days in ht[k].items():
+                      lines.append("   – " + SITE_AD[site] + ": " + ", ".join(str(x) for x in sorted(days)) + " " + new_data[site]["month"] + " günlerine yazılmış")
+                  hafta.append("\n".join(lines))
+              return {"ayni": ayni, "capraz": capraz, "art_arda": art_arda, "hafta_tatili": hafta}
+
+
           def _stage(title, fn):
               print("=== " + title + " ===")
               try:
@@ -396,6 +552,15 @@ jobs:
                           print()
                       if new_data:
                           P.save_data(datadir, new_data, people)
+                      try:
+                          ek = _kontrol_gelismis(new_data, people)
+                      except Exception:
+                          traceback.print_exc()
+                          ek = {}
+                      for st in list(kontrol):
+                          kontrol[st] = ek.get("ayni", {}).get(st, []) + [l for l in kontrol[st] if "birden fazla noktada/yerde" not in l]
+                      for key in ("capraz", "art_arda", "hafta_tatili"):
+                          kontrol[key] = ek.get(key, [])
                   except Exception:
                       traceback.print_exc()
                   finally:
@@ -548,6 +713,11 @@ jobs:
                       "Hastane görev listesi (isteğe bağlı)", "Fakülte görev listesi (isteğe bağlı)"};
               private static final String[] SITE_KEYS = {"yerleske", "hastane", "fakulte"};
               private static final String[] SITE_NAMES = {"Yerleşke", "Hastane", "Fakülte"};
+              private static final String[] KONTROL_KEYS = {"yerleske", "hastane", "fakulte", "capraz", "art_arda", "hafta_tatili"};
+              private static final String[] KONTROL_TITLES = {
+                      "Yerleşke: aynı vardiyada birden fazla yerde", "Hastane: aynı vardiyada birden fazla yerde",
+                      "Fakülte: aynı vardiyada birden fazla yerde", "Listeler arası: aynı gün birden fazla listede",
+                      "Aynı listede aynı gün art arda / birden fazla vardiya", "Uyarı: hafta tatili gününe yazılanlar"};
               private static final String[] MONTHS_TR = {"Ocak", "Şubat", "Mart", "Nisan", "Mayıs", "Haziran",
                       "Temmuz", "Ağustos", "Eylül", "Ekim", "Kasım", "Aralık"};
               private static final String[] DAYS_TR = {"Pazar", "Pazartesi", "Salı", "Çarşamba", "Perşembe", "Cuma", "Cumartesi"};
@@ -937,7 +1107,10 @@ jobs:
                           int n = 0;
                           if (son.has("kontrol")) {
                               JSONObject k = son.getJSONObject("kontrol");
-                              for (String key : SITE_KEYS) {
+                              for (String key : KONTROL_KEYS) {
+                                  if (key.equals("hafta_tatili")) {
+                                      continue;
+                                  }
                                   if (k.has(key)) {
                                       n += k.getJSONArray(key).length();
                                   }
@@ -1083,17 +1256,17 @@ jobs:
                   try {
                       if (son != null && son.has("kontrol")) {
                           JSONObject k = son.getJSONObject("kontrol");
-                          for (int i = 0; i < SITE_KEYS.length; i++) {
-                              if (!k.has(SITE_KEYS[i])) {
+                          for (int i = 0; i < KONTROL_KEYS.length; i++) {
+                              if (!k.has(KONTROL_KEYS[i])) {
                                   continue;
                               }
-                              JSONArray arr = k.getJSONArray(SITE_KEYS[i]);
+                              JSONArray arr = k.getJSONArray(KONTROL_KEYS[i]);
                               if (arr.length() == 0) {
                                   continue;
                               }
-                              sb.append(SITE_NAMES[i]).append("\n");
+                              sb.append(KONTROL_TITLES[i]).append(" (").append(arr.length()).append(")\n\n");
                               for (int j = 0; j < arr.length(); j++) {
-                                  sb.append("• ").append(arr.getString(j)).append("\n");
+                                  sb.append("• ").append(arr.getString(j)).append("\n\n");
                               }
                               sb.append("\n");
                           }
