@@ -83,6 +83,61 @@ jobs:
           done
           ls -l app/src/main/assets/fonts
 
+      - name: Logo ve uygulama ikonunu uret (repoda logo.png varsa onu kullanir)
+        run: |
+          pip install --quiet pillow
+          mkdir -p app/src/main/res/drawable app/src/main/res/mipmap-xxxhdpi app/src/main/res/mipmap-anydpi app/src/main/res/values app/src/main/res/xml
+          LOGO=$(find . -maxdepth 1 -iname 'logo*.png' | head -1)
+          echo "Logo dosyasi: ${LOGO:-yok, gecici ikon uretilecek}"
+          export LOGO
+          python3 - <<'EOF'
+          import os
+          from PIL import Image, ImageDraw, ImageFont
+
+          src = os.environ.get("LOGO") or ""
+          if src and os.path.exists(src):
+              im = Image.open(src).convert("RGBA")
+              bb = im.getbbox()
+              if bb:
+                  im = im.crop(bb)
+          else:
+              im = Image.new("RGBA", (512, 512), (0, 0, 0, 0))
+              d = ImageDraw.Draw(im)
+              d.ellipse([8, 8, 504, 504], fill=(14, 36, 72, 255), outline=(201, 150, 43, 255), width=16)
+              f = ImageFont.truetype("/usr/share/fonts/truetype/dejavu/DejaVuSans-Bold.ttf", 190)
+              w = d.textlength("AÜ", font=f)
+              d.text(((512 - w) / 2, 150), "AÜ", font=f, fill=(255, 255, 255, 255))
+
+
+          def fit(img, box):
+              r = min(box / img.width, box / img.height)
+              return img.resize((max(1, int(img.width * r)), max(1, int(img.height * r))), Image.LANCZOS)
+
+
+          def on_disc(size, disc, inner):
+              """Beyaz yuvarlak zemin uzerine logo: her renkteki logo koyu zeminde de gorunur."""
+              out = Image.new("RGBA", (size, size), (0, 0, 0, 0))
+              d = ImageDraw.Draw(out)
+              o = (size - disc) // 2
+              d.ellipse([o, o, o + disc, o + disc], fill=(255, 255, 255, 255))
+              lg = fit(im, inner)
+              out.paste(lg, ((size - lg.width) // 2, (size - lg.height) // 2), lg)
+              return out
+
+
+          on_disc(256, 248, 196).save("app/src/main/res/drawable/logo.png")
+          on_disc(432, 300, 236).save("app/src/main/res/mipmap-xxxhdpi/ic_launcher_foreground.png")
+          open("app/src/main/res/values/colors.xml", "w").write(
+              '<?xml version="1.0" encoding="utf-8"?>\n<resources>\n    <color name="ic_launcher_background">#0E2448</color>\n</resources>\n')
+          open("app/src/main/res/mipmap-anydpi/ic_launcher.xml", "w").write(
+              '<?xml version="1.0" encoding="utf-8"?>\n'
+              '<adaptive-icon xmlns:android="http://schemas.android.com/apk/res/android">\n'
+              '    <background android:drawable="@color/ic_launcher_background"/>\n'
+              '    <foreground android:drawable="@mipmap/ic_launcher_foreground"/>\n'
+              '</adaptive-icon>\n')
+          print("ikon ve logo hazir")
+          EOF
+
       - name: Gradle proje dosyalarini olustur
         run: |
           cat > settings.gradle <<'EOF'
@@ -167,6 +222,10 @@ jobs:
                   }
               }
           }
+
+          dependencies {
+              implementation 'androidx.core:core:1.12.0'
+          }
           EOF
 
       - name: Android uygulama dosyalarini olustur (ekran + Python koprusu)
@@ -176,9 +235,19 @@ jobs:
           <manifest xmlns:android="http://schemas.android.com/apk/res/android">
               <application
                   android:label="Nöbet Takvimi"
+                  android:icon="@mipmap/ic_launcher"
                   android:allowBackup="false"
                   android:largeHeap="true"
                   android:theme="@android:style/Theme.DeviceDefault.Light.NoActionBar">
+                  <provider
+                      android:name="androidx.core.content.FileProvider"
+                      android:authorities="tr.nobet.app.fileprovider"
+                      android:exported="false"
+                      android:grantUriPermissions="true">
+                      <meta-data
+                          android:name="android.support.FILE_PROVIDER_PATHS"
+                          android:resource="@xml/file_paths" />
+                  </provider>
                   <activity
                       android:name=".MainActivity"
                       android:exported="true"
@@ -190,6 +259,15 @@ jobs:
                   </activity>
               </application>
           </manifest>
+          EOF
+
+          mkdir -p app/src/main/res/xml
+          cat > app/src/main/res/xml/file_paths.xml <<'EOF'
+          <?xml version="1.0" encoding="utf-8"?>
+          <paths>
+              <files-path name="dosyalar" path="." />
+              <cache-path name="gecici" path="." />
+          </paths>
           EOF
 
           cat > app/src/main/python/app_main.py <<'EOF'
@@ -239,6 +317,24 @@ jobs:
               return None
 
 
+          def _kontrol(seg):
+              """run_site'in yazdigi '--- KONTROL EDILECEKLER ---' bolumunu satir listesine cevirir."""
+              out, on = [], False
+              for ln in seg.split("\n"):
+                  if ln.startswith("--- KONTROL EDİLECEKLER ---"):
+                      on = True
+                      continue
+                  if on:
+                      if ln.startswith("  "):
+                          t = ln.strip()
+                          if t.startswith("* "):
+                              t = t[2:]
+                          out.append(t)
+                      else:
+                          break
+              return out
+
+
           def _stage(title, fn):
               print("=== " + title + " ===")
               try:
@@ -283,15 +379,18 @@ jobs:
                       people = P.parse_people(names)
                       print("Isim sayisi:", len(people))
                       new_data = {}
+                      kontrol = {}
                       for site in ("yerleske", "hastane", "fakulte"):
                           if site not in final:
                               continue
                           holder = {}
+                          seg_start = buf.tell()
 
                           def one(site=site, holder=holder):
                               holder["r"] = P.run_site(site, final[site], people, outdir)
 
                           ok = _stage(SITE_AD[site] + " listesi", one)
+                          kontrol[site] = _kontrol(buf.getvalue()[seg_start:]) if ok else []
                           files = []
                           if ok:
                               r = holder["r"]
@@ -319,12 +418,78 @@ jobs:
                   finally:
                       os.chdir(old_cwd)
               result = [r for r in result if r["files"]]
-              return json.dumps({"ok": bool(result), "log": buf.getvalue(), "sites": result}, ensure_ascii=False)
+              log = buf.getvalue()
+              hata = ("Traceback" in log) or ("HATA:" in log) or not result
+              try:
+                  os.makedirs(datadir, exist_ok=True)
+                  with open(os.path.join(datadir, "son.json"), "w", encoding="utf-8") as fh:
+                      json.dump({"sites": result, "kontrol": kontrol, "hata": hata, "log": log}, fh, ensure_ascii=False)
+              except Exception:
+                  pass
+              return json.dumps({"ok": bool(result), "log": log, "sites": result}, ensure_ascii=False)
 
 
-          def gun(datadir, site, date_iso):
+          def gun(datadir, site, date_iso, hour=0, is_today=False):
+              import re
               import nobet_pipeline as P
-              return json.dumps(P.day_view(datadir, site, date_iso), ensure_ascii=False)
+              v = P.day_view(datadir, site, date_iso)
+              if v.get("ok") and is_today:
+                  for sec in v["sections"]:
+                      m = re.search(r"(\d\d):\d\d\D+(\d\d):\d\d", sec["title"])
+                      if m:
+                          sec["current"] = int(m.group(1)) <= int(hour) < int(m.group(2))
+                  v["sections"].sort(key=lambda sec: 0 if sec.get("current") else 1)
+              return json.dumps(v, ensure_ascii=False)
+
+
+          def ara(datadir, date_iso, query):
+              """Verilen gunde, ad ya da koda gore tum listelerde (Yerleske/Hastane/Fakulte) kisinin nerede oldugunu bulur."""
+              import nobet_pipeline as P
+              q = (query or "").strip()
+              try:
+                  with open(os.path.join(datadir, "veri.json"), encoding="utf-8") as fh:
+                      V = json.load(fh)
+              except Exception:
+                  return json.dumps({"ok": False, "msg": "Kayıtlı liste yok. Önce PDF'leri seçip Hazırla'ya bas."}, ensure_ascii=False)
+              ppl = V.get("people", {})
+              if q.isdigit():
+                  codes = {q} if q in ppl else set()
+              else:
+                  fq = P.fold(q)
+                  codes = {k for k, v in ppl.items() if fq and fq in P.fold(v["n"])}
+              if not codes:
+                  return json.dumps({"ok": False, "msg": "\"" + q + "\" için isim ya da kod bulunamadı."}, ensure_ascii=False)
+              if len(codes) > 12:
+                  return json.dumps({"ok": False, "msg": str(len(codes)) + " kişi eşleşti. Biraz daha uzun yazarak daralt."}, ensure_ascii=False)
+              y, m, d = (int(x) for x in date_iso.split("-"))
+              mname = P.MONTH_LIST[m - 1]
+              hits = {}
+              any_site = False
+              for site in ("yerleske", "hastane", "fakulte"):
+                  S = V.get("sites", {}).get(site)
+                  if not S or int(S.get("year") or 0) != y or P.fold(S["month"]) != P.fold(mname):
+                      continue
+                  any_site = True
+                  day = S["days"].get(str(d))
+                  if day is None:
+                      continue
+                  for si, rows in enumerate(day):
+                      for lab, toks in rows:
+                          for k in toks:
+                              if k in codes:
+                                  hits.setdefault(k, []).append("  • " + SITE_AD[site] + " – " + S["titles"][si] + ": " + lab)
+              if not any_site:
+                  return json.dumps({"ok": False, "msg": str(d) + " " + mname + " " + str(y) + " için kayıtlı liste yok."}, ensure_ascii=False)
+              lines = [str(d) + " " + mname + " " + str(y) + " – \"" + q + "\" araması"]
+              for k in sorted(codes, key=int):
+                  p = ppl[k]
+                  lines.append("")
+                  lines.append(p["n"] + " (" + k + ")")
+                  if k in hits:
+                      lines += hits[k]
+                  else:
+                      lines.append("  Bu gün nöbeti yok." + ((" Hafta tatili: " + p["ht"]) if p.get("ht") else ""))
+              return json.dumps({"ok": True, "text": "\n".join(lines)}, ensure_ascii=False)
 
 
           def paylas(kind, datadir, site, date_iso, outdir, fontdir):
@@ -339,11 +504,14 @@ jobs:
           import android.app.Activity;
           import android.app.DatePickerDialog;
           import android.app.Dialog;
+          import android.content.ClipData;
           import android.content.ContentValues;
           import android.content.Intent;
+          import android.content.SharedPreferences;
           import android.database.Cursor;
           import android.graphics.Color;
           import android.graphics.Typeface;
+          import android.graphics.drawable.GradientDrawable;
           import android.net.Uri;
           import android.os.Bundle;
           import android.os.Environment;
@@ -351,13 +519,18 @@ jobs:
           import android.os.Looper;
           import android.provider.MediaStore;
           import android.provider.OpenableColumns;
+          import android.view.Gravity;
           import android.view.ViewGroup;
           import android.webkit.WebView;
           import android.widget.Button;
+          import android.widget.EditText;
+          import android.widget.ImageView;
           import android.widget.LinearLayout;
           import android.widget.ScrollView;
           import android.widget.TextView;
           import android.widget.Toast;
+
+          import androidx.core.content.FileProvider;
 
           import com.chaquo.python.PyObject;
           import com.chaquo.python.Python;
@@ -375,52 +548,64 @@ jobs:
           import java.io.PrintWriter;
           import java.io.StringWriter;
           import java.util.Calendar;
+          import java.util.GregorianCalendar;
           import java.util.Locale;
 
           public class MainActivity extends Activity {
-              private static final int REQ_NAMES = 1;
-              private static final int REQ_YER = 2;
-              private static final int REQ_HAS = 3;
-              private static final int REQ_FAK = 4;
-              private static final String NAVY = "#12295A";
+              private static final String NAVY = "#0E2448";
               private static final String BLUE = "#2F6DB5";
-              private static final String ORANGE = "#E8962E";
+              private static final String GOLD = "#C9962B";
               private static final String GREEN = "#2E7D5B";
+              private static final String GREY = "#8A93AD";
+              private static final String RED = "#B3402F";
+              private static final String BG = "#F3F5FA";
+              private static final String INK = "#16203A";
+              private static final String MUTED = "#6A7390";
+              private static final String[] SLOT_KEYS = {"isim", "yerleske", "hastane", "fakulte"};
+              private static final String[] SLOT_LABELS = {
+                      "İsim ve Kod listesi (zorunlu)", "Yerleşke görev listesi",
+                      "Hastane görev listesi (isteğe bağlı)", "Fakülte görev listesi (isteğe bağlı)"};
               private static final String[] SITE_KEYS = {"yerleske", "hastane", "fakulte"};
               private static final String[] SITE_NAMES = {"Yerleşke", "Hastane", "Fakülte"};
+              private static final String[] MONTHS_TR = {"Ocak", "Şubat", "Mart", "Nisan", "Mayıs", "Haziran",
+                      "Temmuz", "Ağustos", "Eylül", "Ekim", "Kasım", "Aralık"};
+              private static final String[] DAYS_TR = {"Pazar", "Pazartesi", "Salı", "Çarşamba", "Perşembe", "Cuma", "Cumartesi"};
 
-              private Uri namesUri;
-              private Uri yerUri;
-              private Uri hasUri;
-              private Uri fakUri;
-              private TextView tvNames;
-              private TextView tvYer;
-              private TextView tvHas;
-              private TextView tvFak;
-              private TextView tvLog;
+              private SharedPreferences prefs;
+              private final TextView[] slotStatus = new TextView[4];
               private Button btnRun;
               private LinearLayout resultBox;
               private final Handler ui = new Handler(Looper.getMainLooper());
 
               private String todaySite = "yerleske";
               private String todayDate = "";
-              private TextView todayText;
-              private Button todayDateBtn;
+              private Dialog todayDlg;
+              private LinearLayout todayBox;
+              private EditText todayQuery;
+              private TextView todayDateLabel;
               private final Button[] siteBtns = new Button[3];
 
+              // ------------------------------------------------------------ küçük yardımcılar
               private int dp(int v) {
                   return (int) (v * getResources().getDisplayMetrics().density + 0.5f);
               }
 
-              private TextView text(String s, int sp, boolean bold) {
+              private GradientDrawable rounded(String color, int radiusDp) {
+                  GradientDrawable g = new GradientDrawable();
+                  g.setColor(Color.parseColor(color));
+                  g.setCornerRadius(dp(radiusDp));
+                  return g;
+              }
+
+              private TextView text(String s, int sp, boolean bold, String color) {
                   TextView t = new TextView(this);
                   t.setText(s);
                   t.setTextSize(sp);
-                  t.setTextColor(Color.parseColor("#16203A"));
+                  t.setTextColor(Color.parseColor(color));
                   if (bold) {
                       t.setTypeface(t.getTypeface(), Typeface.BOLD);
                   }
-                  t.setPadding(0, dp(6), 0, dp(6));
+                  t.setPadding(0, dp(4), 0, dp(4));
                   return t;
               }
 
@@ -429,7 +614,7 @@ jobs:
                   b.setText(s);
                   b.setAllCaps(false);
                   b.setTextColor(Color.WHITE);
-                  b.setBackgroundColor(Color.parseColor(color));
+                  b.setBackground(rounded(color, 10));
                   LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(
                           ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
                   lp.setMargins(0, dp(6), 0, dp(6));
@@ -437,60 +622,148 @@ jobs:
                   return b;
               }
 
+              private Button smallButton(String s, String color, float weight) {
+                  Button b = new Button(this);
+                  b.setText(s);
+                  b.setAllCaps(false);
+                  b.setTextSize(13);
+                  b.setTextColor(Color.WHITE);
+                  b.setBackground(rounded(color, 10));
+                  LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, weight);
+                  lp.setMargins(dp(3), dp(4), dp(3), dp(4));
+                  b.setLayoutParams(lp);
+                  return b;
+              }
+
+              private LinearLayout vbox() {
+                  LinearLayout l = new LinearLayout(this);
+                  l.setOrientation(LinearLayout.VERTICAL);
+                  return l;
+              }
+
+              private LinearLayout hbox() {
+                  LinearLayout l = new LinearLayout(this);
+                  l.setOrientation(LinearLayout.HORIZONTAL);
+                  return l;
+              }
+
+              private LinearLayout card() {
+                  LinearLayout c = vbox();
+                  c.setBackground(rounded("#FFFFFF", 14));
+                  c.setPadding(dp(14), dp(10), dp(14), dp(10));
+                  LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(
+                          ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+                  lp.setMargins(0, dp(6), 0, dp(6));
+                  c.setLayoutParams(lp);
+                  return c;
+              }
+
+              private ScrollView page(LinearLayout col) {
+                  ScrollView sv = new ScrollView(this);
+                  sv.setBackgroundColor(Color.parseColor(BG));
+                  col.setPadding(dp(14), dp(14), dp(14), dp(28));
+                  sv.addView(col);
+                  return sv;
+              }
+
+              // ------------------------------------------------------------ ana ekran
               @Override
               protected void onCreate(Bundle saved) {
                   super.onCreate(saved);
                   if (!Python.isStarted()) {
                       Python.start(new AndroidPlatform(this));
                   }
+                  prefs = getSharedPreferences("nobet", MODE_PRIVATE);
+                  if (getWindow() != null) {
+                      getWindow().setStatusBarColor(Color.parseColor(NAVY));
+                  }
 
-                  ScrollView sv = new ScrollView(this);
-                  sv.setBackgroundColor(Color.parseColor("#F6F7FB"));
-                  LinearLayout col = new LinearLayout(this);
-                  col.setOrientation(LinearLayout.VERTICAL);
-                  col.setPadding(dp(16), dp(24), dp(16), dp(32));
-                  sv.addView(col);
+                  LinearLayout col = vbox();
 
-                  col.addView(text("Nöbet Takvimi", 26, true));
-                  col.addView(text("Her ay PDF'leri seç; Excel, PDF ve kişi takvimi otomatik hazırlanır. Hastane ve Fakülte isteğe bağlı.", 14, false));
+                  LinearLayout header = hbox();
+                  header.setGravity(Gravity.CENTER_VERTICAL);
+                  header.setBackground(rounded(NAVY, 16));
+                  header.setPadding(dp(16), dp(14), dp(16), dp(14));
+                  ImageView logo = new ImageView(this);
+                  int logoId = getResources().getIdentifier("logo", "drawable", getPackageName());
+                  if (logoId != 0) {
+                      logo.setImageResource(logoId);
+                  }
+                  logo.setScaleType(ImageView.ScaleType.FIT_CENTER);
+                  LinearLayout.LayoutParams llp = new LinearLayout.LayoutParams(dp(60), dp(60));
+                  llp.setMargins(0, 0, dp(14), 0);
+                  logo.setLayoutParams(llp);
+                  LinearLayout titles = vbox();
+                  titles.addView(text("Nöbet Takvimi", 22, true, "#FFFFFF"));
+                  titles.addView(text("Akdeniz Üniversitesi\nKoruma ve Güvenlik", 12, false, "#C9D4EE"));
+                  header.addView(logo);
+                  header.addView(titles);
+                  col.addView(header);
 
                   Button bToday = button("Bugün kim nerede çalışıyor?", GREEN);
                   bToday.setOnClickListener(v -> showToday());
                   col.addView(bToday);
 
-                  Button b0 = button("1) İsim ve Kod listesi PDF'ini seç", NAVY);
-                  tvNames = text("Seçilmedi", 13, false);
-                  Button b1 = button("2) Yerleşke görev listesi PDF'ini seç", NAVY);
-                  tvYer = text("Seçilmedi", 13, false);
-                  Button b2 = button("3) Hastane görev listesi PDF'ini seç (isteğe bağlı)", NAVY);
-                  tvHas = text("Seçilmedi", 13, false);
-                  Button b3 = button("4) Fakülte görev listesi PDF'ini seç (isteğe bağlı)", NAVY);
-                  tvFak = text("Seçilmedi", 13, false);
-                  btnRun = button("Hazırla", ORANGE);
-                  resultBox = new LinearLayout(this);
-                  resultBox.setOrientation(LinearLayout.VERTICAL);
-                  tvLog = text("", 11, false);
-                  tvLog.setTypeface(Typeface.MONOSPACE);
-                  tvLog.setTextIsSelectable(true);
+                  col.addView(text("Aylık listeler", 18, true, NAVY));
+                  for (int i = 0; i < 4; i++) {
+                      final int idx = i;
+                      LinearLayout c = card();
+                      c.addView(text(SLOT_LABELS[i], 15, true, INK));
+                      slotStatus[i] = text("", 13, false, MUTED);
+                      c.addView(slotStatus[i]);
+                      LinearLayout row = hbox();
+                      Button pickB = smallButton("Seç / Değiştir", BLUE, 1f);
+                      pickB.setOnClickListener(v -> pick(idx + 1));
+                      Button clr = smallButton("Temizle", GREY, 1f);
+                      clr.setOnClickListener(v -> clearSlot(idx));
+                      row.addView(pickB);
+                      row.addView(clr);
+                      c.addView(row);
+                      col.addView(c);
+                  }
 
-                  col.addView(b0);
-                  col.addView(tvNames);
-                  col.addView(b1);
-                  col.addView(tvYer);
-                  col.addView(b2);
-                  col.addView(tvHas);
-                  col.addView(b3);
-                  col.addView(tvFak);
-                  col.addView(btnRun);
-                  col.addView(resultBox);
-                  col.addView(tvLog);
-
-                  b0.setOnClickListener(v -> pick(REQ_NAMES));
-                  b1.setOnClickListener(v -> pick(REQ_YER));
-                  b2.setOnClickListener(v -> pick(REQ_HAS));
-                  b3.setOnClickListener(v -> pick(REQ_FAK));
+                  btnRun = button("Hazırla", GOLD);
                   btnRun.setOnClickListener(v -> run());
-                  setContentView(sv);
+                  col.addView(btnRun);
+
+                  resultBox = vbox();
+                  col.addView(resultBox);
+
+                  setContentView(page(col));
+                  refreshSlots();
+                  renderResults();
+              }
+
+              // ------------------------------------------------------------ girdi dosyaları (kalıcı)
+              private File girdi(String key) {
+                  File d = new File(getFilesDir(), "girdi");
+                  d.mkdirs();
+                  return new File(d, key + ".pdf");
+              }
+
+              private String pathOrEmpty(String key) {
+                  File f = girdi(key);
+                  return f.exists() ? f.getAbsolutePath() : "";
+              }
+
+              private void refreshSlots() {
+                  for (int i = 0; i < 4; i++) {
+                      String key = SLOT_KEYS[i];
+                      String name = prefs.getString("n_" + key, null);
+                      if (girdi(key).exists()) {
+                          slotStatus[i].setText("✓ " + (name == null ? "seçildi" : name));
+                          slotStatus[i].setTextColor(Color.parseColor(GREEN));
+                      } else {
+                          slotStatus[i].setText("Seçilmedi");
+                          slotStatus[i].setTextColor(Color.parseColor(MUTED));
+                      }
+                  }
+              }
+
+              private void clearSlot(int idx) {
+                  girdi(SLOT_KEYS[idx]).delete();
+                  prefs.edit().remove("n_" + SLOT_KEYS[idx]).apply();
+                  refreshSlots();
               }
 
               private void pick(int req) {
@@ -507,20 +780,18 @@ jobs:
                   if (res != RESULT_OK || data == null || data.getData() == null) {
                       return;
                   }
-                  Uri u = data.getData();
-                  String name = displayName(u);
-                  if (req == REQ_NAMES) {
-                      namesUri = u;
-                      tvNames.setText(name);
-                  } else if (req == REQ_YER) {
-                      yerUri = u;
-                      tvYer.setText(name);
-                  } else if (req == REQ_HAS) {
-                      hasUri = u;
-                      tvHas.setText(name);
-                  } else if (req == REQ_FAK) {
-                      fakUri = u;
-                      tvFak.setText(name);
+                  int idx = req - 1;
+                  if (idx < 0 || idx > 3) {
+                      return;
+                  }
+                  try {
+                      Uri u = data.getData();
+                      String name = displayName(u);
+                      copyUri(u, girdi(SLOT_KEYS[idx]));
+                      prefs.edit().putString("n_" + SLOT_KEYS[idx], name).apply();
+                      refreshSlots();
+                  } catch (Exception e) {
+                      Toast.makeText(this, "Dosya alınamadı: " + e, Toast.LENGTH_LONG).show();
                   }
               }
 
@@ -554,13 +825,6 @@ jobs:
                   return dst;
               }
 
-              private String copyOrEmpty(Uri u, String name) throws Exception {
-                  if (u == null) {
-                      return "";
-                  }
-                  return copyUri(u, new File(getCacheDir(), name)).getAbsolutePath();
-              }
-
               private String prepareFonts() throws Exception {
                   File dir = new File(getFilesDir(), "fonts");
                   dir.mkdirs();
@@ -584,30 +848,29 @@ jobs:
                   return d.getAbsolutePath();
               }
 
+              // ------------------------------------------------------------ hazırla
               private void run() {
-                  if (namesUri == null || yerUri == null) {
-                      Toast.makeText(this, "En az İsim listesini ve Yerleşke listesini seç", Toast.LENGTH_SHORT).show();
+                  final File nm = girdi("isim");
+                  boolean any = girdi("yerleske").exists() || girdi("hastane").exists() || girdi("fakulte").exists();
+                  if (!nm.exists() || !any) {
+                      Toast.makeText(this, "İsim listesini ve en az bir görev listesini seç", Toast.LENGTH_SHORT).show();
                       return;
                   }
                   btnRun.setEnabled(false);
-                  resultBox.removeAllViews();
-                  tvLog.setText("Çalışıyor, birkaç dakika sürebilir...\n");
+                  btnRun.setText("Hazırlanıyor, lütfen bekle...");
                   new Thread(() -> {
                       String json;
                       try {
-                          String nf = copyOrEmpty(namesUri, "isim.pdf");
-                          String yf = copyOrEmpty(yerUri, "yerleske.pdf");
-                          String hf = copyOrEmpty(hasUri, "hastane.pdf");
-                          String ff = copyOrEmpty(fakUri, "fakulte.pdf");
                           String fonts = prepareFonts();
-                          File out = new File(getCacheDir(), "cikti");
+                          File out = new File(getFilesDir(), "cikti");
                           PyObject mod = Python.getInstance().getModule("app_main");
-                          json = mod.callAttr("run", nf, yf, hf, ff, out.getAbsolutePath(), fonts, dataDir()).toString();
+                          json = mod.callAttr("run", nm.getAbsolutePath(), pathOrEmpty("yerleske"), pathOrEmpty("hastane"),
+                                  pathOrEmpty("fakulte"), out.getAbsolutePath(), fonts, dataDir()).toString();
                       } catch (Throwable t) {
                           json = errorJson(t);
                       }
                       final String res = json;
-                      ui.post(() -> showResult(res));
+                      ui.post(() -> afterRun(res));
                   }).start();
               }
 
@@ -618,39 +881,117 @@ jobs:
                       JSONObject o = new JSONObject();
                       o.put("ok", false);
                       o.put("log", "HATA:\n" + sw.toString());
-                      o.put("sites", new JSONArray());
                       return o.toString();
                   } catch (Exception e) {
-                      return "{\"ok\":false,\"log\":\"hata\",\"sites\":[]}";
+                      return "{\"ok\":false,\"log\":\"hata\"}";
                   }
               }
 
-              private void showResult(String json) {
+              private void afterRun(String json) {
                   btnRun.setEnabled(true);
+                  btnRun.setText("Hazırla");
                   try {
                       JSONObject o = new JSONObject(json);
-                      tvLog.setText(o.getString("log"));
-                      if (!o.getBoolean("ok")) {
-                          Toast.makeText(this, "Hata oluştu, aşağıdaki günlüğe bak", Toast.LENGTH_LONG).show();
-                          return;
+                      if (o.getBoolean("ok")) {
+                          Toast.makeText(this, "Hazır", Toast.LENGTH_SHORT).show();
+                      } else {
+                          Toast.makeText(this, "Bir sorun oluştu", Toast.LENGTH_LONG).show();
+                          showText("Hata ayrıntısı", o.getString("log"));
                       }
-                      resultBox.addView(text("Hazır. Dosyalar İndirilenler/NobetTakvimi klasörüne de kaydedildi.", 14, true));
-                      JSONArray sites = o.getJSONArray("sites");
+                  } catch (Exception e) {
+                      Toast.makeText(this, "Sonuç okunamadı", Toast.LENGTH_LONG).show();
+                  }
+                  renderResults();
+              }
+
+              // ------------------------------------------------------------ sonuçlar (kalıcı)
+              private JSONObject readSon() {
+                  try (InputStream in = new FileInputStream(new File(dataDir(), "son.json"))) {
+                      ByteArrayOutputStream bo = new ByteArrayOutputStream();
+                      pipe(in, bo);
+                      return new JSONObject(bo.toString("UTF-8"));
+                  } catch (Exception e) {
+                      return null;
+                  }
+              }
+
+              private String fileLabel(String n) {
+                  if (n.endsWith(".html")) {
+                      return "Kişi nöbet takvimi";
+                  }
+                  if (n.endsWith(".pdf")) {
+                      return "Görev listesi (PDF)";
+                  }
+                  if (n.contains("Analiz")) {
+                      return "Nöbet analizi (Excel)";
+                  }
+                  return "Görev listesi (Excel)";
+              }
+
+              private void renderResults() {
+                  resultBox.removeAllViews();
+                  JSONObject son = readSon();
+                  if (son == null) {
+                      return;
+                  }
+                  try {
+                      JSONArray sites = son.getJSONArray("sites");
+                      if (sites.length() > 0) {
+                          resultBox.addView(text("Hazır dosyalar", 18, true, NAVY));
+                      }
                       for (int s = 0; s < sites.length(); s++) {
                           JSONObject so = sites.getJSONObject(s);
-                          String ad = so.getString("ad");
-                          resultBox.addView(text(ad, 18, true));
+                          LinearLayout c = card();
+                          c.addView(text(so.getString("ad"), 17, true, NAVY));
                           JSONArray files = so.getJSONArray("files");
                           for (int i = 0; i < files.length(); i++) {
                               File f = new File(files.getString(i));
-                              String mime = mimeOf(f.getName());
-                              Uri saved = saveToDownloads(f, mime);
-                              addOpenButton(ad, f, mime, saved);
+                              if (f.exists()) {
+                                  c.addView(fileRow(fileLabel(f.getName()), f));
+                              }
                           }
+                          resultBox.addView(c);
+                      }
+                      if (sites.length() > 0) {
+                          int n = 0;
+                          if (son.has("kontrol")) {
+                              JSONObject k = son.getJSONObject("kontrol");
+                              for (String key : SITE_KEYS) {
+                                  if (k.has(key)) {
+                                      n += k.getJSONArray(key).length();
+                                  }
+                              }
+                          }
+                          Button kn = button("Kontrol notları (" + n + ")", BLUE);
+                          kn.setOnClickListener(v -> showKontrol());
+                          resultBox.addView(kn);
+                      }
+                      if (son.has("hata") && son.getBoolean("hata")) {
+                          Button h = button("Teknik ayrıntıyı göster", RED);
+                          h.setOnClickListener(v -> showLog());
+                          resultBox.addView(h);
                       }
                   } catch (Exception e) {
-                      tvLog.setText(tvLog.getText() + "\n" + e);
+                      resultBox.addView(text("Sonuçlar okunamadı: " + e, 13, false, RED));
                   }
+              }
+
+              private LinearLayout fileRow(String label, final File f) {
+                  LinearLayout w = vbox();
+                  w.addView(text(label, 14, false, INK));
+                  LinearLayout row = hbox();
+                  final String mime = mimeOf(f.getName());
+                  Button a = smallButton("Aç", BLUE, 1f);
+                  a.setOnClickListener(v -> fileAction(f, mime, "ac"));
+                  Button d = smallButton("İndir", GREEN, 1f);
+                  d.setOnClickListener(v -> fileAction(f, mime, "indir"));
+                  Button s = smallButton("Paylaş", NAVY, 1f);
+                  s.setOnClickListener(v -> fileAction(f, mime, "paylas"));
+                  row.addView(a);
+                  row.addView(d);
+                  row.addView(s);
+                  w.addView(row);
+                  return w;
               }
 
               private String mimeOf(String name) {
@@ -687,38 +1028,33 @@ jobs:
                   }
               }
 
-              private void addOpenButton(String ad, final File f, final String mime, final Uri saved) {
-                  final String n = f.getName();
-                  String label;
-                  if (n.endsWith(".html")) {
-                      label = ad + " – kişi nöbet takvimi (aç)";
-                  } else if (n.endsWith(".pdf")) {
-                      label = ad + " – görev listesi PDF (aç)";
-                  } else if (n.contains("Analiz")) {
-                      label = ad + " – nöbet analizi Excel (aç)";
-                  } else {
-                      label = ad + " – görev listesi Excel (aç)";
+              private void fileAction(File f, String mime, String action) {
+                  if (action.equals("indir")) {
+                      Uri u = saveToDownloads(f, mime);
+                      Toast.makeText(this, u != null ? "İndirilenler/NobetTakvimi klasörüne kaydedildi" : "Dosya kaydedilemedi",
+                              Toast.LENGTH_LONG).show();
+                      return;
                   }
-                  Button b = button(label, BLUE);
-                  b.setOnClickListener(v -> {
-                      if (n.endsWith(".html")) {
-                          showHtml(f);
-                          return;
+                  if (action.equals("ac") && mime.equals("text/html")) {
+                      showHtml(f);
+                      return;
+                  }
+                  try {
+                      Uri u = FileProvider.getUriForFile(this, "tr.nobet.app.fileprovider", f);
+                      boolean open = action.equals("ac");
+                      Intent i = new Intent(open ? Intent.ACTION_VIEW : Intent.ACTION_SEND);
+                      if (open) {
+                          i.setDataAndType(u, mime);
+                      } else {
+                          i.setType(mime);
+                          i.putExtra(Intent.EXTRA_STREAM, u);
                       }
-                      if (saved == null) {
-                          Toast.makeText(this, "Dosya kaydedilemedi", Toast.LENGTH_LONG).show();
-                          return;
-                      }
-                      try {
-                          Intent i = new Intent(Intent.ACTION_VIEW);
-                          i.setDataAndType(saved, mime);
-                          i.addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION);
-                          startActivity(Intent.createChooser(i, "Aç"));
-                      } catch (Exception e) {
-                          Toast.makeText(this, "Bu dosyayı açacak uygulama yok", Toast.LENGTH_LONG).show();
-                      }
-                  });
-                  resultBox.addView(b);
+                      i.setClipData(ClipData.newRawUri("", u));
+                      i.addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION);
+                      startActivity(Intent.createChooser(i, open ? "Aç" : "Paylaş"));
+                  } catch (Exception e) {
+                      Toast.makeText(this, "İşlem yapılamadı: " + e, Toast.LENGTH_LONG).show();
+                  }
               }
 
               private void showHtml(File f) {
@@ -742,102 +1078,291 @@ jobs:
                   }
               }
 
+              // ------------------------------------------------------------ metin pencereleri
+              private void showText(String title, String body) {
+                  LinearLayout col = vbox();
+                  col.addView(text(title, 20, true, NAVY));
+                  TextView t = text(body, 13, false, INK);
+                  t.setTextIsSelectable(true);
+                  col.addView(t);
+                  final Dialog d = new Dialog(this, android.R.style.Theme_DeviceDefault_Light_NoActionBar);
+                  Button close = button("Kapat", NAVY);
+                  close.setOnClickListener(v -> d.dismiss());
+                  col.addView(close);
+                  d.setContentView(page(col));
+                  d.show();
+                  if (d.getWindow() != null) {
+                      d.getWindow().setLayout(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT);
+                  }
+              }
+
+              private void showKontrol() {
+                  JSONObject son = readSon();
+                  StringBuilder sb = new StringBuilder();
+                  try {
+                      if (son != null && son.has("kontrol")) {
+                          JSONObject k = son.getJSONObject("kontrol");
+                          for (int i = 0; i < SITE_KEYS.length; i++) {
+                              if (!k.has(SITE_KEYS[i])) {
+                                  continue;
+                              }
+                              JSONArray arr = k.getJSONArray(SITE_KEYS[i]);
+                              if (arr.length() == 0) {
+                                  continue;
+                              }
+                              sb.append(SITE_NAMES[i]).append("\n");
+                              for (int j = 0; j < arr.length(); j++) {
+                                  sb.append("• ").append(arr.getString(j)).append("\n");
+                              }
+                              sb.append("\n");
+                          }
+                      }
+                  } catch (Exception e) {
+                      sb.append("Notlar okunamadı: ").append(e.toString());
+                  }
+                  if (sb.length() == 0) {
+                      sb.append("Kontrol edilecek bir şey çıkmadı.");
+                  }
+                  showText("Kontrol notları", sb.toString());
+              }
+
+              private void showLog() {
+                  JSONObject son = readSon();
+                  String log = "Kayıt yok.";
+                  try {
+                      if (son != null && son.has("log")) {
+                          log = son.getString("log");
+                      }
+                  } catch (Exception ignored) {
+                  }
+                  showText("Teknik ayrıntı", log);
+              }
+
               // ------------------------------------------------------------ BUGÜN EKRANI
-              private void showToday() {
-                  Calendar c = Calendar.getInstance();
-                  todayDate = String.format(Locale.US, "%04d-%02d-%02d",
+              private String isoOf(Calendar c) {
+                  return String.format(Locale.US, "%04d-%02d-%02d",
                           c.get(Calendar.YEAR), c.get(Calendar.MONTH) + 1, c.get(Calendar.DAY_OF_MONTH));
+              }
 
-                  ScrollView sv = new ScrollView(this);
-                  sv.setBackgroundColor(Color.parseColor("#F6F7FB"));
-                  LinearLayout col = new LinearLayout(this);
-                  col.setOrientation(LinearLayout.VERTICAL);
-                  col.setPadding(dp(16), dp(24), dp(16), dp(32));
-                  sv.addView(col);
+              private String isoToday() {
+                  return isoOf(Calendar.getInstance());
+              }
 
-                  col.addView(text("Bugün kim nerede?", 22, true));
-                  todayDateBtn = button(todayDate, NAVY);
-                  col.addView(todayDateBtn);
+              private Calendar calOf(String iso) {
+                  String[] p = iso.split("-");
+                  return new GregorianCalendar(Integer.parseInt(p[0]), Integer.parseInt(p[1]) - 1, Integer.parseInt(p[2]));
+              }
 
-                  LinearLayout row = new LinearLayout(this);
-                  row.setOrientation(LinearLayout.HORIZONTAL);
+              private String prettyDate(String iso) {
+                  Calendar c = calOf(iso);
+                  return c.get(Calendar.DAY_OF_MONTH) + " " + MONTHS_TR[c.get(Calendar.MONTH)] + " "
+                          + c.get(Calendar.YEAR) + " " + DAYS_TR[c.get(Calendar.DAY_OF_WEEK) - 1];
+              }
+
+              private void moveDay(int delta) {
+                  Calendar c = calOf(todayDate);
+                  c.add(Calendar.DAY_OF_MONTH, delta);
+                  todayDate = isoOf(c);
+                  refreshToday();
+              }
+
+              private void showToday() {
+                  todayDate = isoToday();
+                  LinearLayout col = vbox();
+
+                  LinearLayout top = hbox();
+                  top.setGravity(Gravity.CENTER_VERTICAL);
+                  TextView ttl = text("Bugün kim nerede?", 22, true, NAVY);
+                  ttl.setLayoutParams(new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
+                  Button closeB = smallButton("Kapat", GREY, 0.45f);
+                  closeB.setOnClickListener(v -> todayDlg.dismiss());
+                  top.addView(ttl);
+                  top.addView(closeB);
+                  col.addView(top);
+
+                  LinearLayout nav = hbox();
+                  Button prev = smallButton("◀", NAVY, 0.5f);
+                  prev.setOnClickListener(v -> moveDay(-1));
+                  Button dateB = smallButton("", BLUE, 2.2f);
+                  dateB.setOnClickListener(v -> {
+                      Calendar c = calOf(todayDate);
+                      new DatePickerDialog(this, (view, yy, mm, dd) -> {
+                          todayDate = String.format(Locale.US, "%04d-%02d-%02d", yy, mm + 1, dd);
+                          refreshToday();
+                      }, c.get(Calendar.YEAR), c.get(Calendar.MONTH), c.get(Calendar.DAY_OF_MONTH)).show();
+                  });
+                  todayDateLabel = dateB;
+                  Button next = smallButton("▶", NAVY, 0.5f);
+                  next.setOnClickListener(v -> moveDay(1));
+                  Button now = smallButton("Bugün", GREEN, 1f);
+                  now.setOnClickListener(v -> {
+                      todayDate = isoToday();
+                      refreshToday();
+                  });
+                  nav.addView(prev);
+                  nav.addView(dateB);
+                  nav.addView(next);
+                  nav.addView(now);
+                  col.addView(nav);
+
+                  LinearLayout tabs = hbox();
                   for (int i = 0; i < 3; i++) {
                       final int idx = i;
-                      Button b = new Button(this);
-                      b.setText(SITE_NAMES[i]);
-                      b.setAllCaps(false);
-                      b.setTextColor(Color.WHITE);
-                      LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f);
-                      lp.setMargins(dp(2), dp(6), dp(2), dp(6));
-                      b.setLayoutParams(lp);
+                      Button b = smallButton(SITE_NAMES[i], NAVY, 1f);
                       b.setOnClickListener(v -> {
                           todaySite = SITE_KEYS[idx];
                           refreshToday();
                       });
                       siteBtns[i] = b;
-                      row.addView(b);
+                      tabs.addView(b);
                   }
-                  col.addView(row);
+                  col.addView(tabs);
 
-                  Button bImg = button("Resim olarak paylaş", BLUE);
-                  bImg.setOnClickListener(v -> share("png"));
-                  Button bPdf = button("PDF olarak paylaş", BLUE);
-                  bPdf.setOnClickListener(v -> share("pdf"));
-                  col.addView(bImg);
-                  col.addView(bPdf);
+                  LinearLayout search = hbox();
+                  search.setGravity(Gravity.CENTER_VERTICAL);
+                  todayQuery = new EditText(this);
+                  todayQuery.setHint("Ad veya kod ara (tüm listelerde)");
+                  todayQuery.setSingleLine(true);
+                  todayQuery.setLayoutParams(new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
+                  Button go = smallButton("Ara", BLUE, 0.4f);
+                  go.setOnClickListener(v -> refreshToday());
+                  search.addView(todayQuery);
+                  search.addView(go);
+                  col.addView(search);
 
-                  todayText = text("", 14, false);
-                  todayText.setTextIsSelectable(true);
-                  col.addView(todayText);
+                  todayBox = vbox();
+                  col.addView(todayBox);
 
-                  todayDateBtn.setOnClickListener(v -> {
-                      String[] p = todayDate.split("-");
-                      int y = Integer.parseInt(p[0]);
-                      int m = Integer.parseInt(p[1]) - 1;
-                      int d = Integer.parseInt(p[2]);
-                      new DatePickerDialog(this, (view, yy, mm, dd) -> {
-                          todayDate = String.format(Locale.US, "%04d-%02d-%02d", yy, mm + 1, dd);
-                          refreshToday();
-                      }, y, m, d).show();
-                  });
+                  LinearLayout sc = card();
+                  sc.addView(text("Bu günün listesini dışarı aktar", 15, true, INK));
+                  sc.addView(text("Resim", 13, false, MUTED));
+                  sc.addView(actionRow("png"));
+                  sc.addView(text("PDF", 13, false, MUTED));
+                  sc.addView(actionRow("pdf"));
+                  col.addView(sc);
 
-                  Dialog dlg = new Dialog(this, android.R.style.Theme_DeviceDefault_Light_NoActionBar);
-                  dlg.setContentView(sv);
-                  dlg.show();
-                  if (dlg.getWindow() != null) {
-                      dlg.getWindow().setLayout(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT);
+                  todayDlg = new Dialog(this, android.R.style.Theme_DeviceDefault_Light_NoActionBar);
+                  todayDlg.setContentView(page(col));
+                  todayDlg.show();
+                  if (todayDlg.getWindow() != null) {
+                      todayDlg.getWindow().setLayout(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT);
                   }
                   refreshToday();
               }
 
-              private void refreshToday() {
-                  todayDateBtn.setText("Tarih: " + todayDate + "  (değiştirmek için dokun)");
-                  for (int i = 0; i < 3; i++) {
-                      siteBtns[i].setBackgroundColor(Color.parseColor(todaySite.equals(SITE_KEYS[i]) ? ORANGE : NAVY));
+              private LinearLayout actionRow(final String kind) {
+                  LinearLayout row = hbox();
+                  Button a = smallButton("Aç", BLUE, 1f);
+                  a.setOnClickListener(v -> dayFile(kind, "ac"));
+                  Button d = smallButton("İndir", GREEN, 1f);
+                  d.setOnClickListener(v -> dayFile(kind, "indir"));
+                  Button s = smallButton("Paylaş", NAVY, 1f);
+                  s.setOnClickListener(v -> dayFile(kind, "paylas"));
+                  row.addView(a);
+                  row.addView(d);
+                  row.addView(s);
+                  return row;
+              }
+
+              private String msgJson(String m) {
+                  try {
+                      JSONObject o = new JSONObject();
+                      o.put("ok", false);
+                      o.put("msg", m);
+                      return o.toString();
+                  } catch (Exception e) {
+                      return "{\"ok\":false,\"msg\":\"hata\"}";
                   }
-                  todayText.setText("Yükleniyor...");
+              }
+
+              private void refreshToday() {
+                  todayDateLabel.setText(prettyDate(todayDate));
+                  for (int i = 0; i < 3; i++) {
+                      siteBtns[i].setBackground(rounded(todaySite.equals(SITE_KEYS[i]) ? GOLD : NAVY, 10));
+                  }
+                  todayBox.removeAllViews();
+                  todayBox.addView(text("Yükleniyor...", 14, false, MUTED));
                   final String site = todaySite;
                   final String date = todayDate;
+                  final String q = todayQuery.getText().toString().trim();
+                  final boolean isToday = date.equals(isoToday());
+                  final int hour = Calendar.getInstance().get(Calendar.HOUR_OF_DAY);
                   new Thread(() -> {
-                      String msg;
+                      String json;
                       try {
                           PyObject mod = Python.getInstance().getModule("app_main");
-                          String json = mod.callAttr("gun", dataDir(), site, date).toString();
-                          JSONObject o = new JSONObject(json);
-                          msg = o.getBoolean("ok") ? o.getString("text") : o.getString("msg");
+                          if (q.isEmpty()) {
+                              json = mod.callAttr("gun", dataDir(), site, date, hour, isToday).toString();
+                          } else {
+                              json = mod.callAttr("ara", dataDir(), date, q).toString();
+                          }
                       } catch (Throwable t) {
-                          msg = "Hata: " + t;
+                          json = msgJson("Hata: " + t);
                       }
-                      final String shown = msg;
+                      final String res = json;
                       ui.post(() -> {
-                          if (site.equals(todaySite) && date.equals(todayDate)) {
-                              todayText.setText(shown);
+                          if (site.equals(todaySite) && date.equals(todayDate) && q.equals(todayQuery.getText().toString().trim())) {
+                              showDay(res);
                           }
                       });
                   }).start();
               }
 
-              private void share(final String kind) {
+              private void showDay(String json) {
+                  todayBox.removeAllViews();
+                  try {
+                      JSONObject o = new JSONObject(json);
+                      if (!o.getBoolean("ok")) {
+                          LinearLayout c = card();
+                          c.addView(text(o.getString("msg"), 14, false, INK));
+                          todayBox.addView(c);
+                          return;
+                      }
+                      if (!o.has("sections")) {
+                          LinearLayout c = card();
+                          TextView t = text(o.getString("text"), 14, false, INK);
+                          t.setTextIsSelectable(true);
+                          c.addView(t);
+                          todayBox.addView(c);
+                          return;
+                      }
+                      todayBox.addView(text(o.getString("title"), 17, true, NAVY));
+                      JSONArray secs = o.getJSONArray("sections");
+                      if (secs.length() == 0) {
+                          todayBox.addView(text("Bu gün için nöbet kaydı yok.", 14, false, MUTED));
+                      }
+                      for (int s = 0; s < secs.length(); s++) {
+                          JSONObject sec = secs.getJSONObject(s);
+                          boolean cur = sec.has("current") && sec.getBoolean("current");
+                          LinearLayout c = card();
+                          TextView hd = text((cur ? "● ŞU AN  ·  " : "") + sec.getString("title"), 15, true, "#FFFFFF");
+                          hd.setBackground(rounded(cur ? GOLD : BLUE, 8));
+                          hd.setPadding(dp(10), dp(6), dp(10), dp(6));
+                          c.addView(hd);
+                          JSONArray rows = sec.getJSONArray("rows");
+                          for (int r = 0; r < rows.length(); r++) {
+                              JSONArray row = rows.getJSONArray(r);
+                              JSONArray names = row.getJSONArray(1);
+                              StringBuilder sb = new StringBuilder();
+                              for (int k = 0; k < names.length(); k++) {
+                                  if (k > 0) {
+                                      sb.append("\n");
+                                  }
+                                  sb.append("• ").append(names.getString(k));
+                              }
+                              c.addView(text(row.getString(0), 14, true, NAVY));
+                              TextView nm = text(sb.toString(), 14, false, INK);
+                              nm.setPadding(dp(8), 0, 0, dp(6));
+                              c.addView(nm);
+                          }
+                          todayBox.addView(c);
+                      }
+                  } catch (Exception e) {
+                      todayBox.addView(text("Gösterilemedi: " + e, 13, false, RED));
+                  }
+              }
+
+              private void dayFile(final String kind, final String action) {
                   final String site = todaySite;
                   final String date = todayDate;
                   new Thread(() -> {
@@ -850,31 +1375,14 @@ jobs:
                           path = "";
                       }
                       final String p = path;
-                      ui.post(() -> doShare(p, kind));
+                      ui.post(() -> {
+                          if (p == null || p.isEmpty()) {
+                              Toast.makeText(this, "Bu tarih için liste yok", Toast.LENGTH_LONG).show();
+                              return;
+                          }
+                          fileAction(new File(p), kind.equals("png") ? "image/png" : "application/pdf", action);
+                      });
                   }).start();
-              }
-
-              private void doShare(String path, String kind) {
-                  if (path == null || path.isEmpty()) {
-                      Toast.makeText(this, "Bu tarih için paylaşılacak liste yok", Toast.LENGTH_LONG).show();
-                      return;
-                  }
-                  File f = new File(path);
-                  String mime = kind.equals("png") ? "image/png" : "application/pdf";
-                  Uri u = saveToDownloads(f, mime);
-                  if (u == null) {
-                      Toast.makeText(this, "Dosya hazırlanamadı", Toast.LENGTH_LONG).show();
-                      return;
-                  }
-                  try {
-                      Intent i = new Intent(Intent.ACTION_SEND);
-                      i.setType(mime);
-                      i.putExtra(Intent.EXTRA_STREAM, u);
-                      i.addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION);
-                      startActivity(Intent.createChooser(i, "Paylaş"));
-                  } catch (Exception e) {
-                      Toast.makeText(this, "Paylaşım açılamadı", Toast.LENGTH_LONG).show();
-                  }
               }
           }
           EOF
